@@ -24,6 +24,9 @@ import {
   normalizeExerciseRecord,
   normalizeRecord,
   normalizeMealTemplates,
+  normalizeFoodCorrections,
+  planFoodCorrectionSave,
+  normalizeVisionPrefs,
   planMealTemplateSave,
   planDayTemplateSave,
   removeMealTemplate,
@@ -477,6 +480,45 @@ export async function deleteMealTemplate(id) {
 /** 只吃最近 200 条 meals；排序/去重/limit 全在 pure.js 里可测。 */
 export async function recentFoodItems(limit = 12) {
   return collectRecentFoodItems(await db.getAll('meals'), limit);
+}
+
+// ---------- 视觉识别纠错映射 / 拍照辅助偏好（同样只放 meta，不新增 object store、不抬 IDB 版本号） ----------
+
+// 按「识别出的原名 → 用户纠正的名字」建映射，最多 200 条（最久未用淘汰，逻辑在 pure.js）。
+const FOOD_CORRECTIONS_KEY = 'foodCorrections';
+// 拍照辅助偏好：目前只有「参照物提示」开关，默认开。
+const VISION_PREFS_KEY = 'visionPrefs';
+
+export async function getFoodCorrections() {
+  return normalizeFoodCorrections(await db.getMeta(FOOD_CORRECTIONS_KEY, []));
+}
+
+/** 整表覆盖写：归一化 + 截到 200 条后落库（视图层采用映射后回写刷新 usedAt 也走这里）。 */
+export async function saveFoodCorrections(corrections) {
+  const next = normalizeFoodCorrections(corrections);
+  await db.setMeta(FOOD_CORRECTIONS_KEY, next);
+  return next;
+}
+
+/** 记一条纠正：同名（trim + 小写）覆盖，保留用户写法的展示名；空名抛中文错且不落库。 */
+export async function rememberFoodCorrection({ from, to } = {}) {
+  const { corrections, entry } = planFoodCorrectionSave(await getFoodCorrections(), { from, to });
+  await db.setMeta(FOOD_CORRECTIONS_KEY, corrections);
+  return entry;
+}
+
+/** 拍照辅助偏好：读不到 / 脏值一律回落默认（参照物提示开）。 */
+export async function getVisionPrefs() {
+  return normalizeVisionPrefs(await db.getMeta(VISION_PREFS_KEY, null));
+}
+
+/** 部分更新：只传 refHint 时不会把将来的其它偏好冲掉。 */
+export async function saveVisionPrefs(patch = {}) {
+  const cur = await getVisionPrefs();
+  const src = patch && typeof patch === 'object' ? patch : {};
+  const next = normalizeVisionPrefs({ ...cur, ...src });
+  await db.setMeta(VISION_PREFS_KEY, next);
+  return next;
 }
 
 // ---------- 运动 ----------

@@ -1761,6 +1761,105 @@ function testRecentFoodItemsPure() {
   });
 }
 
+// ---------- pure: 视觉识别纠错映射（meta.foodCorrections）与参照物提示偏好 ----------
+
+function testFoodCorrectionsPure() {
+  check('纠错映射：写入 → 读回 → 同原名自动命中（trim + 小写归一化比较，展示保留用户写法）', () => {
+    const first = pure.planFoodCorrectionSave([], { from: ' 鸡蛋 ', to: '鸭蛋' }, 1000);
+    deep(first.corrections, [{ key: '鸡蛋', from: '鸡蛋', to: '鸭蛋', usedAt: 1000 }], '归一化后的映射表');
+    eq(first.entry.to, '鸭蛋', '回传写入的那一条');
+    eq(pure.findFoodCorrection(first.corrections, '鸡蛋')?.to, '鸭蛋', '同原名命中');
+    eq(pure.findFoodCorrection(first.corrections, '  鸡蛋  ')?.to, '鸭蛋', '首尾空格不影响命中');
+    eq(pure.findFoodCorrection(first.corrections, '鸡 蛋'), null, '只做首尾 trim，不吞中间空格');
+
+    const en = pure.planFoodCorrectionSave(first.corrections, { from: 'BIG MAC', to: '巨无霸' }, 2000);
+    eq(pure.findFoodCorrection(en.corrections, ' big mac ')?.to, '巨无霸', '大小写不敏感');
+    eq(en.corrections.find((c) => c.key === 'big mac').from, 'BIG MAC', '展示保留用户写法（不改原大小写）');
+    eq(en.corrections.find((c) => c.key === 'big mac').to, '巨无霸');
+  });
+
+  check('纠错映射：同原名再次纠正原地覆盖，不同原名互不影响', () => {
+    let list = pure.planFoodCorrectionSave([], { from: '鸡蛋', to: '鸭蛋' }, 10).corrections;
+    list = pure.planFoodCorrectionSave(list, { from: '番茄', to: '西红柿' }, 11).corrections;
+    eq(list.length, 2, '两个不同的原名各一条');
+
+    const again = pure.planFoodCorrectionSave(list, { from: ' 鸡蛋 ', to: '鹌鹑蛋' }, 12).corrections;
+    eq(again.length, 2, '同原名纠正应覆盖而不是新增');
+    eq(pure.findFoodCorrection(again, '鸡蛋').to, '鹌鹑蛋', '覆盖成新名字');
+    eq(pure.findFoodCorrection(again, '番茄').to, '西红柿', '另一个原名不受影响');
+    eq(pure.findFoodCorrection(again, '土豆'), null, '没有映射过的名字不命中');
+  });
+
+  check('纠错映射：上限 200 条，超出按最久未用淘汰', () => {
+    eq(pure.FOOD_CORRECTION_LIMIT, 200, '上限常量');
+    let list = [];
+    for (let i = 0; i < 205; i += 1) {
+      list = pure.planFoodCorrectionSave(list, { from: '食物' + i, to: '纠正' + i }, 1000 + i).corrections;
+    }
+    eq(list.length, 200, '最多保留 200 条');
+    eq(pure.findFoodCorrection(list, '食物0'), null, '最久未用的应被淘汰');
+    eq(pure.findFoodCorrection(list, '食物4'), null, '最久未用的 5 条都应淘汰');
+    eq(pure.findFoodCorrection(list, '食物5').to, '纠正5', '第 201 条起仍在表内');
+    eq(list[0].key, '食物204', '最近用过的排最前');
+    eq(list[199].key, '食物5', '表尾是最久未用的那条');
+  });
+
+  check('纠错映射：脏数据（非数组 / null / 非对象 / 非字符串值 / Symbol）不崩', () => {
+    deep(pure.normalizeFoodCorrections(null), [], 'null -> []');
+    deep(pure.normalizeFoodCorrections('oops'), [], '非数组 -> []');
+    deep(pure.normalizeFoodCorrections({ from: '鸡蛋', to: '鸭蛋' }), [], '对象但不是数组 -> []');
+    deep(pure.normalizeFoodCorrections([
+      null, 1, 'x', [], { from: 1, to: '鸭蛋' }, { from: '鸡蛋', to: 2 }, { from: '  ', to: '鸭蛋' }, { from: '鸡蛋', to: '  ' },
+    ]), [], '非法条目全部过滤，且不抛');
+    eq(pure.normalizeFoodCorrections([{ from: '鸡蛋', to: '鸭蛋', usedAt: Symbol('x') }])[0].usedAt, 0, 'usedAt 脏值归 0');
+    eq(pure.findFoodCorrection(null, '鸡蛋'), null);
+    eq(pure.findFoodCorrection([{ from: '鸡蛋', to: '鸭蛋' }], null), null);
+    eq(pure.findFoodCorrection(undefined, undefined), null);
+
+    let msg = '';
+    try { pure.planFoodCorrectionSave(null, { from: '   ', to: '鸭蛋' }); } catch (err) { msg = err.message; }
+    eq(msg, '要纠正的食物名不能为空', '空原名的中文错误');
+    msg = '';
+    try { pure.planFoodCorrectionSave(null, { from: '鸡蛋', to: '  ' }); } catch (err) { msg = err.message; }
+    eq(msg, '纠正后的食物名不能为空', '空纠正名的中文错误');
+  });
+
+  check('纠错映射：采用后 bump 最近使用时间，未命中的不变', () => {
+    const list = pure.normalizeFoodCorrections([
+      { from: '鸡蛋', to: '鸭蛋', usedAt: 1 },
+      { from: '番茄', to: '西红柿', usedAt: 2 },
+    ]);
+    const bumped = pure.bumpFoodCorrections(list, [' 鸡蛋 '], 99);
+    eq(pure.findFoodCorrection(bumped, '鸡蛋').usedAt, 99, '采用过的映射刷新时间');
+    eq(pure.findFoodCorrection(bumped, '番茄').usedAt, 2, '没采用的保持原时间');
+    eq(bumped[0].key, '鸡蛋', '刚用过的排最前');
+    deep(pure.bumpFoodCorrections(list, [], 99), list, '没有命中名时保持原样');
+    deep(pure.bumpFoodCorrections(list, ['不存在'], 99), list, '没命中的名字不产生新条目');
+  });
+
+  check('applyFoodCorrectionNames：只换名字并带上原名，不改入参', () => {
+    const items = [{ name: '鸡蛋', grams: 50, kcal: 72 }, { name: '菠菜', grams: 100, kcal: 28 }];
+    const corrections = [{ from: '鸡蛋', to: '鸭蛋', usedAt: 1 }];
+    const out = pure.applyFoodCorrectionNames(items, corrections, 50);
+    eq(out.items[0].name, '鸭蛋', '命中项改名');
+    eq(out.items[0].correctedFrom, '鸡蛋', '带上识别出的原名');
+    eq(out.items[0].grams, 50, '其余字段原样');
+    eq(out.items[1].name, '菠菜', '不同原名不受影响');
+    eq('correctedFrom' in out.items[1], false, '没命中的条目不加标记');
+    eq(items[0].name, '鸡蛋', '入参不被修改');
+    eq(out.corrections[0].usedAt, 50, '采用后刷新最近使用时间');
+  });
+
+  check('视觉偏好：参照物提示默认开，显式关掉才算关，脏值回落默认', () => {
+    deep(pure.normalizeVisionPrefs(null), { refHint: true }, '读不到 -> 默认开');
+    deep(pure.normalizeVisionPrefs(undefined), { refHint: true });
+    deep(pure.normalizeVisionPrefs('oops'), { refHint: true }, '脏数据 -> 默认开');
+    deep(pure.normalizeVisionPrefs({ refHint: false }), { refHint: false }, '显式 false 才关');
+    deep(pure.normalizeVisionPrefs({ refHint: 'false' }), { refHint: true }, '只认布尔 false');
+    deep(pure.normalizeVisionPrefs({ refHint: 0 }), { refHint: true }, '0 不算关');
+  });
+}
+
 // ---------- pure: 聚合与 CSV ----------
 
 function testAggregate() {
@@ -2904,6 +3003,170 @@ async function testStoreMealTemplates() {
       msg = err.message;
     }
     eq(msg, IDB_MSG);
+  });
+}
+
+
+// ---------- 视图层：设置页「识别偏好」的状态整形与读取降级 ----------
+// views/settings.js 在 import 时只定义函数、不碰 DOM，所以逻辑套件里也能安全加载。
+
+async function testVisionPrefsPanelUi() {
+  const settingsView = await import('../views/settings.js');
+
+  await checkAsync('设置页「识别偏好」：refHintView 双向文案与 aria 状态自洽', async () => {
+    const on = settingsView.refHintView({ refHint: true });
+    eq(on.refHint, true);
+    eq(on.statusText, '当前：开');
+    eq(on.toggleText, '关闭参照物提示');
+    eq(on.pressed, 'true');
+    const off = settingsView.refHintView({ refHint: false });
+    eq(off.refHint, false);
+    eq(off.statusText, '当前：关');
+    eq(off.toggleText, '打开参照物提示', '关掉之后必须给出「打开」入口，否则就是单向死路');
+    eq(off.pressed, 'false');
+    ok(on.hintText !== off.hintText, '开 / 关两种状态的说明文案应当不同');
+  });
+
+  await checkAsync('设置页「识别偏好」：refHintView 对脏值与读不到一律按默认「开」', async () => {
+    for (const raw of [null, undefined, 'oops', [], { refHint: 'false' }, { refHint: 0 }, { refHint: null }]) {
+      eq(settingsView.refHintView(raw).refHint, true, '脏值不该把参照物提示关掉：' + String(raw));
+    }
+    eq(settingsView.refHintView({ refHint: false }).refHint, false, '只有显式布尔 false 才算关');
+    eq(settingsView.refHintView({ refHint: false, other: 1 }).refHint, false, '多余键不影响');
+  });
+
+  await checkAsync('设置页「识别偏好」：correctionsView 条数 = 归一化后的条数，0 条时不可清空', async () => {
+    const empty = settingsView.correctionsView(null);
+    eq(empty.count, 0);
+    eq(empty.countText, '已完成 0 条纠正');
+    eq(empty.canClear, false, '0 条时不能给出可点的清空按钮');
+    const three = settingsView.correctionsView([
+      { from: '米饭', to: '蛋炒饭', usedAt: 3 },
+      { from: '鸡蛋', to: '鸭蛋', usedAt: 2 },
+      { from: '豆腐', to: '豆干', usedAt: 1 },
+    ]);
+    eq(three.count, 3);
+    eq(three.countText, '已完成 3 条纠正');
+    eq(three.canClear, true);
+    // 脏行（null / 数字 / 空名 / 字符串）只被丢掉，不计入条数
+    const dirty = settingsView.correctionsView([null, 42, { from: '', to: 'x' }, { from: '米饭', to: '蛋炒饭' }, 'oops']);
+    eq(dirty.count, 1, '脏行不该计入条数');
+    eq(dirty.countText, '已完成 1 条纠正');
+    eq(dirty.canClear, true);
+    eq(settingsView.correctionsView({ from: '米饭', to: '蛋炒饭' }).count, 0, '整表不是数组时按 0 条');
+  });
+
+  await checkAsync('设置页「识别偏好」：读库 reject / 同步抛都降级成默认值，异常不许抛给渲染函数', async () => {
+    const rejected = await settingsView.readVisionPanel({
+      readPrefs: () => Promise.reject(new Error('IDB 读不到')),
+      readCorrections: () => Promise.reject(new Error('IDB 读不到')),
+    });
+    eq(rejected.refHint.refHint, true, '读失败时按默认「开」渲染');
+    eq(rejected.corrections.count, 0);
+    eq(rejected.corrections.canClear, false);
+
+    let caught = null;
+    let thrown = null;
+    try {
+      thrown = await settingsView.readVisionPanel({
+        readPrefs: () => { throw new Error('同步抛'); },
+        readCorrections: () => { throw new Error('同步抛'); },
+      });
+    } catch (err) {
+      caught = err;
+    }
+    eq(caught, null, '读取失败不该把异常抛给渲染函数（整页会变成加载失败）');
+    eq(thrown.refHint.refHint, true);
+    eq(thrown.corrections.count, 0);
+
+    const good = await settingsView.readVisionPanel({
+      readPrefs: async () => ({ refHint: false }),
+      readCorrections: async () => [{ from: '米饭', to: '蛋炒饭' }],
+    });
+    eq(good.refHint.refHint, false, '正常读到 false 要如实显示「关」');
+    eq(good.corrections.count, 1);
+    eq(good.corrections.canClear, true);
+  });
+}
+
+// ---------- store: 纠错映射落库（meta.foodCorrections）与参照物提示偏好（meta.visionPrefs） ----------
+
+async function testFoodCorrectionsStore() {
+  await checkAsync('store: 纠错映射写入 → 读回 → 同原名自动采用（大小写/前后空格归一化）', async () => {
+    if (!IDB_ABSENT) return;
+    await withFakeIdb(async () => {
+      deep(await store.getFoodCorrections(), [], '一次都没写过时是空表');
+      const entry = await store.rememberFoodCorrection({ from: ' 鸡蛋 ', to: '鸭蛋' });
+      eq(entry.to, '鸭蛋', '回传写入的那一条');
+      eq(entry.from, '鸡蛋', 'from 去首尾空格');
+
+      const rows = await store.getFoodCorrections();
+      eq(rows.length, 1, '落库一条');
+      eq(rows[0].from, '鸡蛋');
+      eq(pure.findFoodCorrection(rows, ' 鸡蛋 ')?.to, '鸭蛋', '同原名命中');
+
+      await store.rememberFoodCorrection({ from: '鸡蛋', to: '鹌鹑蛋' });
+      const again = await store.getFoodCorrections();
+      eq(again.length, 1, '同名纠正只留一条');
+      eq(pure.findFoodCorrection(again, '鸡蛋').to, '鹌鹑蛋', '读回的是覆盖后的名字');
+
+      const raw = await db.getMeta('foodCorrections', null);
+      ok(Array.isArray(raw) && raw.length === 1, 'meta 里存的是归一化后的数组');
+    });
+  });
+
+  await checkAsync('store: 纠错映射脏 meta 不崩，读出时也守住 200 条上限', async () => {
+    if (!IDB_ABSENT) return;
+    await withFakeIdb(async () => {
+      await db.setMeta('foodCorrections', 'oops');
+      deep(await store.getFoodCorrections(), []);
+
+      await db.setMeta('foodCorrections', [null, { from: 1 }, { from: '番茄', to: '西红柿', usedAt: 1 }]);
+      deep((await store.getFoodCorrections()).map((c) => c.key), ['番茄']);
+
+      const many = Array.from({ length: 250 }, (_, i) => ({ from: '食物' + i, to: '纠正' + i, usedAt: i }));
+      await db.setMeta('foodCorrections', many);
+      const capped = await store.getFoodCorrections();
+      eq(capped.length, 200, '读出时截到 200 条');
+      eq(capped[0].key, '食物249', '最近用过的排最前');
+      eq(pure.findFoodCorrection(capped, '食物0'), null, '最久未用的被淘汰');
+    });
+  });
+
+  await checkAsync('store: 空白纠正名抛中文错误且不落库', async () => {
+    if (!IDB_ABSENT) return;
+    await withFakeIdb(async () => {
+      const cases = [
+        [{ from: '   ', to: '鸭蛋' }, '要纠正的食物名不能为空'],
+        [{}, '要纠正的食物名不能为空'],
+        [undefined, '要纠正的食物名不能为空'],
+        [{ from: '鸡蛋', to: ' ' }, '纠正后的食物名不能为空'],
+      ];
+      for (const [bad, want] of cases) {
+        let msg = '';
+        try { await store.rememberFoodCorrection(bad); } catch (err) { msg = err.message; }
+        eq(msg, want, '空白纠正名的中文错误：' + JSON.stringify(bad));
+      }
+      deep(await store.getFoodCorrections(), [], '失败不写脏数据');
+    });
+  });
+
+  await checkAsync('store: 参照物提示开关默认开 → 关掉后持久化 → 读不到时回落默认', async () => {
+    if (!IDB_ABSENT) return;
+    await withFakeIdb(async () => {
+      deep(await store.getVisionPrefs(), { refHint: true }, '默认开');
+      const saved = await store.saveVisionPrefs({ refHint: false });
+      deep(saved, { refHint: false }, '关掉后的返回值');
+      deep(await store.getVisionPrefs(), { refHint: false }, '关掉后持久化');
+
+      await db.setMeta('visionPrefs', 'oops');
+      deep(await store.getVisionPrefs(), { refHint: true }, '读不到/脏值回落默认开');
+
+      await store.saveVisionPrefs({ refHint: 'x' });
+      deep(await store.getVisionPrefs(), { refHint: true }, '脏参数不会把提示关掉');
+      await store.saveVisionPrefs({ refHint: true });
+      deep(await store.getVisionPrefs(), { refHint: true }, '重新打开');
+    });
   });
 }
 
@@ -5562,6 +5825,7 @@ export async function run() {
   testMealTemplatePure();
   testDayTemplateMessage();
   testRecentFoodItemsPure();
+  testFoodCorrectionsPure();
   testAggregate();
   testRoundTrip();
   testPurity();
@@ -5578,6 +5842,9 @@ export async function run() {
   await testSlotOffsetUiContract();
   // 同样注入假 indexedDB；每段都在 finally 里清掉 db.js 单例
   await testStoreMealTemplates();
+  await testFoodCorrectionsStore();
+  // 设置页「识别偏好」区：状态整形 + 读取降级（纯函数，不需要 DOM）
+  await testVisionPrefsPanelUi();
   // 套餐原地编辑：saveMealTemplate 透传 id 的落库路径
   await testMealTemplateInPlaceStore();
   await testStoreExerciseLog();

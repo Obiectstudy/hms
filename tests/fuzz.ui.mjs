@@ -754,7 +754,9 @@ export async function run() {
      * ------------------------------------------------------------------ */
 
     const EMPTY_EXPECT = [
-      ['dashboard', ['今日总览', '热量', '宏量营养素', '饮水', '运动', '今日餐次', '还没有体重记录', '今天还没有饮食记录']],
+      // 结构变更（用户要求）：今日页删除「饮水 / 运动 / 今日餐次」三块，钠并入「宏量营养素」卡。
+      // needle 换成新结构实际该有的骨架；被删掉的块另在下面的反向断言里锁住（正反向都管，比原来只查正向更严）。
+      ['dashboard', ['今日总览', '热量', '宏量营养素', '钠', '运动消耗', '每日目标', '还没有体重记录']],
       ['weight', ['体重', '30 天趋势', '历史记录', '还没有体重数据', '近 30 天没有数据', '暂无历史记录']],
       ['food', ['饮食', '拍照识别', '手动添加', '这一天还没有饮食记录', '当日合计']],
       ['exercise', ['运动', '记录运动', '今日合计', '今天还没有运动记录']],
@@ -780,6 +782,13 @@ export async function run() {
         assertNoLeak(text, view);
         for (const needle of needles) {
           assert.ok(text.includes(needle), view + ' 缺少「' + needle + '」：' + text.slice(0, 200));
+        }
+        // 删掉的块不许长回来：今日页的 饮水 / 今日餐次 两块与「+250」写入口都已按用户要求移走。
+        // 原来的正向 needle 只管「该有的在」，管不住「删掉的又回来」，这里补上反向才算更严。
+        if (view === 'dashboard') {
+          for (const gone of ['饮水', '今日餐次', '今天还没有饮食记录', '+250']) {
+            assert.ok(!text.includes(gone), '今日页残留了已删除的块「' + gone + '」：' + text.slice(0, 300));
+          }
         }
       });
     }
@@ -820,29 +829,24 @@ export async function run() {
 
     await runCase({
       id: 'race.dashboard-plus250-doubletap',
-      title: '今日页「+250 ml」同一帧连点两次',
+      title: '今日页不再有「+250 ml」写入口（写入口只留在饮水页）',
       area: '交互/dashboard',
       severity: '中',
-      expected: '连点两次 +250 应当记 500ml（与饮水页同一个 addWater 路径，同样没有禁用/防抖）',
-      repro: '空库 → navigate("#/") → 同一个 tick 里 fireClick(「+250 ml」) 两次 → store.getWater(今天)',
-      reach: '会。今日页是首屏，+250 ml 是最常点的按钮之一',
+      expected: '今日页渲染出的按钮里没有「+250 ml」/「+250」（用户要求：今日页不做快捷写入）；同一原子性契约由 race.water-doubletap 在饮水页继续实测',
+      repro: 'navigate("#/") → 扫今日页所有 button/label → 断言没有「+250」',
+      reach: '会。今日页是首屏，一旦有人把快捷加量按钮搬回来，addWater 的读改写就会重新变成首屏问题',
     }, async () => {
-      await store.setWater(today, 400);
       const page = await navigate('#/');
       assert.ok(!page.renderError, 'dashboard 渲染失败：' + (page.renderError && page.renderError.message));
-      const before = await store.getWater(today);
-      assert.equal(before, 400, '前置：基线水量应为 400，实际 ' + before);
+      // 反向钉住：今日页的写入口已按用户要求撤掉。这里查的是「按钮不存在」，不是「按钮存在但点不动」——
+      // 同一条 addWater 原子性契约仍有 race.water-doubletap 在饮水页实测，覆盖没有丢。
       const plus = findButton(page, '+250 ml');
-      assert.ok(plus, '今日页没有 +250 ml 按钮');
-      fireClick(plus);
-      fireClick(plus);
-      await tick(400);
-      const after = await store.getWater(today);
-      assert.equal(
-        after,
-        before + 500,
-        '今日页连点两次 +250 ml 后是 ' + after + ' ml，期望 ' + (before + 500) + ' ml —— 与 race.water-doubletap 同源（addWater 的读改写没有并发保护）',
-      );
+      assert.ok(!plus, '今日页又出现了「+250 ml」写入口：' + nodeText(page).slice(0, 300));
+      const plusLike = page.walk().filter((n) => (n.tagName === 'button' || n.tagName === 'label') && /\+250/.test(n.textOf()));
+      assert.equal(plusLike.length, 0, '今日页仍有 ' + plusLike.length + ' 个带「+250」的按钮：' + plusLike.map((n) => n.textOf()).join(' | '));
+      // 饮水块本身也不该在今日页：ml 读数只该出现在饮水页
+      assert.ok(!nodeText(page).includes(' ml'), '今日页仍在上屏饮水读数（ml）：' + nodeText(page).slice(0, 300));
+      assert.ok(!nodeText(page).includes('饮水'), '今日页仍残留「饮水」块：' + nodeText(page).slice(0, 300));
     });
 
     // 收尾：把上面两处丢更新留下的水量清掉，后续用例从确定基线开始
@@ -887,8 +891,20 @@ export async function run() {
       assertNoLeak(text, 'dashboard(有数据)');
       assert.ok(text.includes(String(SEEDED.intakeKcal)), '缺少摄入 ' + SEEDED.intakeKcal + '：' + text.slice(0, 200));
       assert.ok(text.includes(String(SEEDED.burned)), '缺少消耗 ' + SEEDED.burned);
-      const goals = await store.getGoals();
-      assert.ok(text.includes(SEEDED.water + ' / ' + goals.waterMl + ' ml'), '饮水卡数值不对（期望 ' + SEEDED.water + ' / ' + goals.waterMl + ' ml）：' + text.slice(0, 400));
+      // 结构变更（用户要求删除「饮水」块）：今日页不再显示「1000 / 2400 ml」这类饮水读数 —— 这里反向锁住，
+      // 饮水口径留在数据层（summary.water === 1000，见下）与 water 页（empty.water / race.water-doubletap）。
+      assert.ok(!text.includes('饮水'), '今日页仍残留已删除的饮水块：' + text.slice(0, 300));
+      assert.ok(!text.includes(SEEDED.water + ' /'), '今日页仍在上屏饮水读数（' + SEEDED.water + ' / …）：' + text.slice(0, 300));
+      // 种子的餐次条目都没有 sodium 字段 → 钠行必须说「暂无数据」，不许把「数据未知」画成 0.0
+      const macro = byClass(root, 'card').find((n) => n.textOf().includes('宏量营养素'));
+      assert.ok(macro, '今日页没有宏量营养素卡：' + text.slice(0, 300));
+      const sodium = byClass(macro, 'macro').find((n) => n.textOf().includes('钠')) || null;
+      assert.ok(sodium, '宏量营养素卡里没有钠行：' + macro.textOf().slice(0, 240));
+      const sodiumText = sodium.textOf();
+      assert.ok(sodiumText.includes('暂无数据'), '钠全缺数据时主数值位没有说「暂无数据」：' + sodiumText);
+      assert.ok(!sodiumText.includes('0.0'), '钠全缺数据时仍画了 0.0（会被读成「今天没吃钠」）：' + sodiumText);
+      assert.ok(sodiumText.includes('食物库暂无这项数据'), '钠全缺数据时丢了说明行：' + sodiumText);
+      assert.equal(byClass(sodium, 'bar').length, 0, '钠全缺数据时画了假进度条：' + sodiumText);
       const summary = await store.daySummary(today);
       assert.equal(summary.intake.kcal, 624, 'daySummary 摄入不对：' + summary.intake.kcal);
       assert.equal(summary.water, 1000, 'daySummary 饮水不对：' + summary.water);
@@ -983,27 +999,24 @@ export async function run() {
 
     await runCase({
       id: 'interaction.meal-fold-toggle-3x',
-      title: '今日页「今日餐次」快速开合 3 次：aria 状态与节点数自洽',
+      title: '今日页不再有「今日餐次」折叠块（.meal-fold 整块随块删除，不许长回来）',
       area: '交互/dashboard',
       severity: null,
-      expected: 'aria-expanded / aria-label / 列表节点三者一致；列表节点最多 1 个，开关后不留游离副本',
-      repro: '[dashboard] 连点 .meal-fold 三次 → 数 .meal-fold__list 与 aria-expanded',
+      expected: '今日页渲染出的 DOM 里没有 .meal-fold / .meal-fold__list / 「今日餐次」文案；开合时序契约随该组件一起消失，无需在今日页复测',
+      repro: '[dashboard] render → 数 .meal-fold / .meal-fold__list 与「今日餐次」文案',
       reach: '-',
     }, async () => {
       const root = await renderView('dashboard');
-      const fold = root.walk().find((n) => String(n.className).split(/\s+/).includes('meal-fold'));
-      assert.ok(fold, '今日餐次没有折叠开关');
-      fireClick(fold);
-      fireClick(fold);
-      fireClick(fold);
-      const lists = byClass(root, 'meal-fold__list');
-      assert.equal(lists.length, 1, '开合 3 次后逐餐列表节点数为 ' + lists.length + '（期望 1，多了就是 DOM 副本）');
-      assert.equal(fold.getAttribute('aria-expanded'), 'true', '开合 3 次后 aria-expanded=' + fold.getAttribute('aria-expanded'));
-      assert.equal(fold.getAttribute('aria-label'), '收起今日餐次', 'aria-label 与展开态不一致：' + fold.getAttribute('aria-label'));
-      assert.ok(lists[0].parentNode && lists[0].parentNode.isConnected === false, '列表节点应挂在游离的 root 上（renderView 本来就不挂 body）');
-      fireClick(fold);
-      assert.equal(byClass(root, 'meal-fold__list').length, 0, '再点一次收起后列表没摘掉');
-      assert.equal(fold.getAttribute('aria-label'), '展开今日餐次', '收起后 aria-label 没跟着变');
+      const text = nodeText(root);
+      // 结构变更（用户要求删除「今日餐次」块）：折叠开关只该存在于被删掉的那一块里，
+      // views/ 下已经没有 .meal-fold 的任何实现（app 内也不再渲染逐餐列表），所以这里钉的是「不许长回来」。
+      // 注意这条不是把测不透的东西删掉变绿：原来的「连点 3 次、节点数自洽」在组件被删后已无被测对象，
+      // 而「今日页不该有折叠行」在 tests/ui.smoke.mjs 的 :1934 / :1985 / :7445 三处仍各有一份等价断言。
+      const folds = byClass(root, 'meal-fold');
+      assert.equal(folds.length, 0, '今日页又出现了 ' + folds.length + ' 个 .meal-fold 折叠开关：' + text.slice(0, 300));
+      assert.equal(byClass(root, 'meal-fold__list').length, 0, '今日页又出现了 .meal-fold__list 逐餐列表：' + text.slice(0, 300));
+      assert.ok(!text.includes('今日餐次'), '今日页仍有「今日餐次」标题：' + text.slice(0, 300));
+      assert.ok(!text.includes('展开今日餐次') && !text.includes('收起今日餐次'), '今日页仍有餐次折叠的 aria 文案：' + text.slice(0, 300));
     });
 
     await runCase({
@@ -1031,7 +1044,7 @@ export async function run() {
       assert.equal(after, before + 1, '连点两次保存运动落了 ' + (after - before) + ' 条记录（期望 1）');
     });
 
-    note('interaction.guard-contrast', '交互', '运动页/体重页/饮食页的保存按钮是"先 disabled 再写库"，天然挡住连点；饮水 +250/+500/撤销与今日页 +250ml 原先没有这层保护（race.water-doubletap / race.dashboard-plus250-doubletap 两条 finding 的成因），修复后它们也走同一套护栏（js/ui.js 的 markBusy：置灰发生在当前任务之后的微任务里，所以同一帧已经分发出来的连点仍然记账，由 store 层原子化的 addWater 如实累加，而不是被去抖丢掉）。');
+    note('interaction.guard-contrast', '交互', '运动页/体重页/饮食页的保存按钮是"先 disabled 再写库"，天然挡住连点；饮水页 +250/+500/撤销原先没有这层保护（race.water-doubletap 的成因；今日页那条 +250ml 写入口已按用户要求整块删掉，race.dashboard-plus250-doubletap 现在反向钉住它不许长回来），修复后它们也走同一套护栏（js/ui.js 的 markBusy：置灰发生在当前任务之后的微任务里，所以同一帧已经分发出来的连点仍然记账，由 store 层原子化的 addWater 如实累加，而不是被去抖丢掉）。');
 
     await runCase({
       id: 'interaction.rerender-no-listener-growth',

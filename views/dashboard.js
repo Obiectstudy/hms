@@ -1,14 +1,13 @@
-// 今日总览（SPEC §7「今日」）。只读聚合 + 两个快捷写入（饮水）。
-import { el, ring, bar, toast, emptyState, fmtKcal, fmtDateCN, fmtTime, fmt1, markBusy, armPageMotion, staggerEnter, countUp } from '../js/ui.js';
-import { localDateStr, targetMacros, weightStats, sumItems, round1, kgToUnit, weightUnitLabel } from '../js/nutrition.js';
-import { daySummary, getGoals, recentWeights, addWater, getSettings, exportStatus } from '../js/store.js';
+// 今日总览（SPEC §7「今日」）。只读聚合；写入口都在各自的专页（饮水 / 运动 / 饮食），今日页不再做快捷写入。
+import { el, ring, bar, toast, emptyState, fmtKcal, fmtDateCN, fmt1, armPageMotion, staggerEnter, countUp } from '../js/ui.js';
+import { localDateStr, targetMacros, weightStats, round1, kgToUnit, weightUnitLabel } from '../js/nutrition.js';
+import { daySummary, getGoals, recentWeights, getSettings, exportStatus } from '../js/store.js';
 // currentDailyTargets 走命名空间导入：命名导入缺导出会在模块链接期直接抛 SyntaxError（整页连同套件一起崩），
 // 而这条接口由并行的实现方交付 —— 中间态必须能降级。与 views/food.js 里 foodsLib.foodUnits 同一套防御。
 import * as storeApi from '../js/store.js';
 // 导出下载只有一份实现（view 之间共用，避免两处逻辑漂移）。
 import { exportBackupJSON } from './settings.js';
 
-const SLOT_LABEL = { breakfast: '早餐', lunch: '午餐', dinner: '晚餐', snack: '加餐' };
 // 提醒阈值：从未备份，或上次备份已满 7 天。
 const BACKUP_REMIND_DAYS = 7;
 const go = (hash) => window.HMS.navigate(hash);
@@ -29,23 +28,7 @@ export function needsBackupReminder(status) {
   return Number.isFinite(days) && days >= BACKUP_REMIND_DAYS;
 }
 
-/**
- * 条目标题：只有「是对象、且 name 是有内容的字符串」才算一项。
- * 半截写入 / 手改过的库里可能有 null 或数字，渲染层要跳过它们 —— 但不上屏 undefined，
- * 也不因为一条脏记录把整页变成「这个页面加载失败了」。（数据层该怎么校验是数据层的事。）
- */
-function itemNames(items) {
-  return (Array.isArray(items) ? items : [])
-    .map((item) => (item && typeof item === 'object' && typeof item.name === 'string' ? item.name.trim() : ''))
-    .filter(Boolean);
-}
-
-/** 脏条目也一并交给 sumItems 兜底（它按字段逐个取值），但 items 本身不是数组时按「无条目」处理。 */
-function safeItems(items) {
-  return Array.isArray(items) ? items : [];
-}
-
-function macroRow({ label, value, target, color, unit = 'g' }) {
+function macroRow({ label, value, target, color, unit = 'g', note }) {
   return el('div', { className: 'col macro' },
     el('div', { className: 'row row--between' },
       el('span', { className: 'label', text: label }),
@@ -56,6 +39,7 @@ function macroRow({ label, value, target, color, unit = 'g' }) {
       ),
     ),
     bar({ value, max: target, color }),
+    note ? el('div', { className: 'macro__note muted', text: note }) : null,
   );
 }
 
@@ -199,7 +183,8 @@ function progressRow({ label, totals, targets, unit, kind, color }) {
 }
 
 /**
- * 每日目标卡：目标表（比例 + 克数）+ 纤维 / 钠进度 + 推算依据。
+ * 每日目标卡：目标表（比例 + 克数）+ 纤维进度 + 推算依据。
+ * 钠不在这张卡里 —— 用户要求钠作为宏量营养素之一，与碳水 / 蛋白质 / 脂肪并列（见 macroCard）。
  * 数据一律来自 currentDailyTargets()：这里不重算 BM / TDEE，也没有第二套口径。
  */
 function targetCard(targets, dayItems) {
@@ -224,10 +209,6 @@ function targetCard(targets, dayItems) {
   card.appendChild(progressRow({
     label: '膳食纤维', totals: nutrientTotals(dayItems, 'fiber'), targets: t.fiber && t.fiber.g,
     unit: ' g', kind: 'floor', color: 'var(--brand-2)',
-  }));
-  card.appendChild(progressRow({
-    label: '钠', totals: nutrientTotals(dayItems, 'sodium'), targets: t.sodium && t.sodium.mg,
-    unit: ' mg', kind: 'limit', color: 'var(--brand-2)',
   }));
   const basis = basisText(t.basis);
   if (basis) card.appendChild(el('div', { className: 'muted', text: basis }));
@@ -304,6 +285,65 @@ function fiberRow(items) {
       el('span', { className: 'macro__nums' }, el('span', { className: 'strong', text: shown })),
     ),
     note ? el('div', { className: 'muted', text: note }) : null,
+  );
+}
+
+/**
+ * 钠一行：用户要求钠是宏量营养素之一，与碳水 / 蛋白质 / 脂肪并列 —— 同一张卡、同一套进度条。
+ * 口径与「每日目标」卡里的纤维行完全一致（nutrientTotals 只累加有值的条目、缺数据说缺数据），
+ * 但方向必须反过来：钠是「不超过」型上限，超了说「已超」，没超说「距上限」。
+ *
+ * 缺数据不是 0（与膳食纤维「缺数据不显示纤 0」同一条红线）：食物库里多数条目没有 sodium 字段，
+ * 照常画 0.0 会被读成「今天完全没摄入钠」，真相是「数据未知」。所以这一行单独特判：
+ *   · 一条钠数据都没有   → 主数值位说「暂无数据」，且不画进度条（0% 的假进度同样会被读成没吃钠）；
+ *   · 部分条目有钠数据   → 报已知值之和，并标注「（部分食物无数据）」；
+ *   · 全部条目都有钠数据 → 照常「X / 上限 mg」+ 进度条。
+ * 只有钠这一行特判：macroRow 的通用格式契约（碳水 / 蛋白质 / 脂肪）一个字不动。
+ */
+function sodiumRow(items, targets) {
+  const totals = nutrientTotals(items, 'sodium');
+  const limit = Number(targets && targets.sodium && targets.sodium.mg);
+  const usable = Number.isFinite(limit) && limit > 0;
+  const known = totals.value != null;
+  const progress = known && usable ? limitProgress(totals.value, limit, ' mg') : null;
+
+  // 已知读数沿用 macroRow 的数字文本（fmt1，一位小数）：同屏四行口径必须一致，两种精度会互相打架。
+  const main = known ? fmt1(totals.value) : '暂无数据';
+  const note = known
+    ? `${progress ? progress.note : '目标数据不完整'}${totals.missing > 0 ? '（部分食物无数据）' : ''}`
+    : (totals.total ? '食物库暂无这项数据' : '暂无钠数据');
+
+  return el('div', { className: 'col macro' },
+    el('div', { className: 'row row--between' },
+      el('span', { className: 'label', text: '钠' }),
+      el('span', { className: 'macro__nums' },
+        el('span', { className: `strong${known ? '' : ' macro__unknown'}`, text: main }),
+        // 上限跟着读数位一起给：没有读数时也保留「/ 2000 mg」，与碳水/蛋白/脂肪同一列对齐
+        el('span', { className: 'muted', text: usable ? ` / ${numText(limit)} mg` : ' mg' }),
+      ),
+    ),
+    // 没有已知读数就不画进度：一条 0% 的空填充和「0.0」一样会被读成「今天没吃钠」。
+    progress ? bar({ value: totals.value, max: limit, color: progress.warn ? 'var(--warn)' : 'var(--brand-2)' }) : null,
+    note ? el('div', { className: `macro__note muted${progress && progress.warn ? ' trend-up' : ''}`, text: note }) : null,
+  );
+}
+
+/**
+ * 宏量营养素卡：碳水 / 蛋白质 / 脂肪 / 钠（并列，同一套进度条）+ 膳食纤维（只报摄取量）。
+ * 「每日目标」卡只管目标口径与推算依据，不再重复画钠的进度 —— 同屏两处同一个读数只会互相打架。
+ */
+function macroCard(intake, dayItems, targets, goals) {
+  const grams = targetMacroGrams(targets, goals);
+  const t = normalizeDailyTargets(targets);
+  return el('div', { className: 'card col' },
+    el('div', { className: 'card__head', style: { marginBottom: '0' } },
+      el('div', { className: 'card__title', text: '宏量营养素' }),
+    ),
+    macroRow({ label: '碳水', value: intake.carb, target: grams.carb, color: 'var(--carb)' }),
+    macroRow({ label: '蛋白质', value: intake.protein, target: grams.protein, color: 'var(--protein)' }),
+    macroRow({ label: '脂肪', value: intake.fat, target: grams.fat, color: 'var(--fat)' }),
+    sodiumRow(dayItems, t),
+    fiberRow(dayItems),
   );
 }
 
@@ -401,19 +441,11 @@ export async function render(root, options = {}) {
     ),
   ));
 
-  const macroTargets = targetMacroGrams(targets, goals);
-  mountCard(el('div', { className: 'card col' },
-    el('div', { className: 'card__head', style: { marginBottom: '0' } },
-      el('div', { className: 'card__title', text: '宏量营养素' }),
-    ),
-    macroRow({ label: '碳水', value: intake.carb, target: macroTargets.carb, color: 'var(--carb)' }),
-    macroRow({ label: '蛋白质', value: intake.protein, target: macroTargets.protein, color: 'var(--protein)' }),
-    macroRow({ label: '脂肪', value: intake.fat, target: macroTargets.fat, color: 'var(--fat)' }),
-    fiberRow(dayItems),
-  ));
+  // 碳水 / 蛋白质 / 脂肪 / 钠 并列在同一张卡里（用户决策：钠就是宏量营养素之一，带进度）。
+  mountCard(macroCard(intake, dayItems, targets, goals));
 
-  // 每日目标（比例 + 克数 + 纤维 / 钠进度 + 推算依据）：口径与克数一律取自 currentDailyTargets()，
-  // 这里不重算 BM / TDEE，也不再存第二套目标。
+  // 每日目标（比例 + 克数 + 纤维进度 + 推算依据）：口径与克数一律取自 currentDailyTargets()，
+  // 这里不重算 BM / TDEE，也不再存第二套目标。钠的进度在上一张宏量营养素卡里，不在本卡重复。
   mountCard(targetCard(targets, dayItems));
 
   // 体重卡：没有数据时给下一步按钮，避免用户看死胡同。
@@ -441,101 +473,6 @@ export async function render(root, options = {}) {
     ));
   }
   mountCard(weightCard);
-
-  const waterTarget = Number(goals.waterMl) || 2000;
-  const water = Number(summary.water) || 0;
-
-  // 快捷加量：写入在 store 层是原子的（同一帧连点两次各记各的），这里只把「正在提交」
-  // 画出来（按钮置灰），失败时给一句中文提示 —— 不再让异常冒到事件循环外面去。
-  const quickWaterButton = () => {
-    const button = el('button', { className: 'btn btn--primary', text: '+250 ml' });
-    button.addEventListener('click', async () => {
-      const release = markBusy(button);
-      try {
-        await addWater(date, 250);
-        toast('已记录 250ml', 'ok');
-        await window.HMS.refresh();
-      } catch (err) {
-        toast(`记录失败：${err && err.message ? err.message : err}`, 'error');
-      } finally {
-        release();
-      }
-    });
-    return button;
-  };
-
-  mountCard(el('div', { className: 'card' },
-    el('div', { className: 'card__head' },
-      el('div', { className: 'card__title', text: '饮水' }),
-      el('div', { className: `pill ${water >= waterTarget ? 'pill--ok' : ''}`, text: `${water} / ${waterTarget} ml` }),
-    ),
-    bar({ value: water, max: waterTarget, color: 'var(--water)' }),
-    el('div', { className: 'row', style: { marginTop: '12px' } },
-      quickWaterButton(),
-      el('button', { className: 'btn btn--ghost', text: '去饮水页', onClick: () => go('#/water') }),
-    ),
-  ));
-
-  mountCard(el('div', { className: 'card' },
-    el('div', { className: 'card__head' },
-      el('div', { className: 'card__title', text: '运动' }),
-      el('button', { className: 'btn btn--ghost btn--sm', text: '记录', onClick: () => go('#/exercise') }),
-    ),
-    el('div', { className: 'row row--between' },
-      statBlock('今日消耗', fmtKcal(burned), 'kcal'),
-      el('div', { className: 'col align-end' },
-        el('div', { className: 'label', text: '运动次数' }),
-        el('div', { className: 'strong', text: `${(summary.exercises || []).length} 次` }),
-      ),
-    ),
-  ));
-
-  // 「今日餐次」默认折成一行：头行本身就是折叠开关，点它才展开逐餐列表；
-  // 「去记录」是并列的按钮（不是头行的子节点），点它只跳饮食页、不触发展开。
-  const meals = Array.isArray(summary.meals) ? summary.meals : [];
-  const mealCard = el('div', { className: 'card' });
-  const recordBtn = el('button', { className: 'btn btn--ghost btn--sm', text: '去记录', onClick: () => go('#/food') });
-  if (!meals.length) {
-    mealCard.appendChild(el('div', { className: 'card__head' },
-      el('div', { className: 'card__title', text: '今日餐次' }),
-      recordBtn,
-    ));
-    mealCard.appendChild(emptyState('今天还没有饮食记录', '拍照记录第一餐', () => go('#/food')));
-  } else {
-    const totalKcal = meals.reduce((sum, meal) => sum + sumItems(safeItems(meal.items)).kcal, 0);
-    const list = el('div', { className: 'list meal-fold__list' });
-    for (const meal of meals.slice().sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))) {
-      const total = sumItems(safeItems(meal.items));
-      const names = itemNames(meal.items);
-      const summaryText = names.length > 2 ? `${names.slice(0, 2).join('、')} 等 ${names.length} 项` : names.join('、');
-      list.appendChild(el('div', { className: 'list__item' },
-        el('div', { className: 'list__item--main' },
-          el('div', { className: 'strong', text: `${SLOT_LABEL[meal.slot] || '餐次'} · ${fmtKcal(total.kcal)} kcal` }),
-          el('div', { className: 'list__item--meta', text: `${summaryText || '无条目'}${meal.createdAt ? ' · ' + fmtTime(meal.createdAt) : ''}` }),
-        ),
-        el('div', { className: 'pill', text: meal.source === 'ai' ? 'AI' : '手动' }),
-      ));
-    }
-    const caret = el('span', { className: 'meal-fold__caret', text: '▼', attr: { 'aria-hidden': 'true' } });
-    const toggle = el('button', {
-      className: 'meal-fold',
-      type: 'button',
-      attr: { 'aria-expanded': 'false', 'aria-label': '展开今日餐次' },
-      onClick: () => {
-        const open = toggle.getAttribute('aria-expanded') !== 'true';
-        toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
-        toggle.setAttribute('aria-label', `${open ? '收起' : '展开'}今日餐次`);
-        caret.textContent = open ? '▲' : '▼';
-        if (open) mealCard.appendChild(list);
-        else list.remove();
-      },
-    },
-      el('span', { className: 'card__title', text: `今日餐次 · ${meals.length} 餐 ${fmtKcal(totalKcal)} kcal` }),
-      caret,
-    );
-    mealCard.appendChild(el('div', { className: 'card__head meal-fold__head' }, toggle, recordBtn));
-  }
-  mountCard(mealCard);
 
   // 动效接线（只在这一处收口）：先按顺序挂卡片的错峰入场，再打开页面作用域并排一次
   // 「摘掉进度起点」的帧回调 —— 本页所有进度条 / 环因此同一帧从 0 长到终值。

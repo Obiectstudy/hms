@@ -405,6 +405,110 @@ export function removeMealTemplate(templates, id) {
   return normalizeMealTemplates(templates).filter((t) => t.id !== key);
 }
 
+// ---------- 视觉识别纠错映射（meta.foodCorrections） ----------
+
+// 映射表上限：超过就按最久未用（usedAt 最小）淘汰，避免 meta 无限长。
+export const FOOD_CORRECTION_LIMIT = 200;
+
+/** 归一化比较键：只 trim + 小写；展示用的 from/to 保留用户写法（也只 trim）。 */
+export function correctionKey(name) {
+  return typeof name === 'string' ? name.trim().toLowerCase() : '';
+}
+
+/**
+ * usedAt 只认有限数值与数字串（取整）；null / 对象 / Symbol / 空串一律 0。
+ * 不能直接 Number(v)：Number(Symbol()) 会抛 TypeError，脏 meta 会把整页带崩。
+ */
+function correctionStamp(v) {
+  if (typeof v === 'number') return Number.isFinite(v) ? Math.trunc(v) : 0;
+  if (typeof v === 'string' && v.trim()) {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.trunc(n) : 0;
+  }
+  return 0;
+}
+
+/**
+ * 数组级整形：非数组 -> []；非对象 / 空名 / 非字符串一律跳过；同名（归一化键）只留最近使用的一条；
+ * 按 usedAt 降序排、截到 FOOD_CORRECTION_LIMIT 条。脏数据只会被丢掉，绝不抛。
+ */
+export function normalizeFoodCorrections(rows) {
+  const byKey = new Map();
+  for (const rec of Array.isArray(rows) ? rows : []) {
+    if (!rec || typeof rec !== 'object' || Array.isArray(rec)) continue;
+    const from = text(rec.from);
+    const to = text(rec.to);
+    const key = correctionKey(from);
+    if (!key || !to) continue;
+    const entry = { key, from, to, usedAt: correctionStamp(rec.usedAt) };
+    const prev = byKey.get(key);
+    if (!prev || entry.usedAt >= prev.usedAt) byKey.set(key, entry);
+  }
+  return [...byKey.values()]
+    .sort((a, b) => b.usedAt - a.usedAt)
+    .slice(0, FOOD_CORRECTION_LIMIT);
+}
+
+/** 查一条映射：归一化键相等即命中；脏值 / 空名一律 null。 */
+export function findFoodCorrection(corrections, name) {
+  const key = correctionKey(name);
+  if (!key) return null;
+  return normalizeFoodCorrections(corrections).find((c) => c.key === key) || null;
+}
+
+/** 写入一条纠正：同名（归一化键）覆盖、usedAt 取本次时间、超出上限按最久未用淘汰。空名抛中文错。 */
+export function planFoodCorrectionSave(existing, input, at = Date.now()) {
+  const src = input && typeof input === 'object' ? input : {};
+  const from = text(src.from);
+  const to = text(src.to);
+  const key = correctionKey(from);
+  if (!key) throw new Error('要纠正的食物名不能为空');
+  if (!to) throw new Error('纠正后的食物名不能为空');
+  const list = normalizeFoodCorrections(existing).filter((c) => c.key !== key);
+  const entry = { key, from, to, usedAt: correctionStamp(at) };
+  // 与旧条目同一毫秒时新写入的排前面（stable sort 保持 unshift 后的顺序），避免刚记的纠正被挤出 200 条。
+  list.unshift(entry);
+  return { corrections: normalizeFoodCorrections(list), entry: { ...entry } };
+}
+
+/** 采用过哪些映射就把它们的 usedAt 刷新到本次时间（LRU 的「用」），没命中的条目不动。 */
+export function bumpFoodCorrections(corrections, names, at = Date.now()) {
+  const list = normalizeFoodCorrections(corrections);
+  const touched = new Set((Array.isArray(names) ? names : []).map(correctionKey).filter(Boolean));
+  if (!touched.size) return list;
+  const stamp = correctionStamp(at);
+  return normalizeFoodCorrections(list.map((c) => (touched.has(c.key) ? { ...c, usedAt: stamp } : c)));
+}
+
+/**
+ * 纯函数：按映射把条目名字换成纠正后的写法（只改名字，不查库、不算营养）。
+ * 命中项带 correctedFrom（识别出的原名）；未命中的条目原样返回（同一个对象，不复制）。
+ * 返回值里的 corrections 已刷新 usedAt，调用方决定要不要落库。
+ */
+export function applyFoodCorrectionNames(items, corrections, at = Date.now()) {
+  const list = normalizeFoodCorrections(corrections);
+  const used = [];
+  const out = (Array.isArray(items) ? items : []).map((item) => {
+    if (!item || typeof item !== 'object') return item;
+    const name = text(item.name);
+    const hit = name ? list.find((c) => c.key === correctionKey(name)) : null;
+    if (!hit) return item;
+    used.push(hit.key);
+    return { ...item, name: hit.to, correctedFrom: name };
+  });
+  return { items: out, corrections: bumpFoodCorrections(list, used, at) };
+}
+
+// ---------- 拍照辅助偏好（meta.visionPrefs） ----------
+
+/** 参照物提示默认开：只有显式存成布尔 false 才算用户关掉了，其余（缺键 / 脏值）一律回落默认。 */
+export const VISION_PREFS_DEFAULT = Object.freeze({ refHint: true });
+
+export function normalizeVisionPrefs(raw) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  return { refHint: src.refHint === false ? false : true };
+}
+
 // ---------- 最近吃过的食物 ----------
 
 function byRecentFirst(a, b) {

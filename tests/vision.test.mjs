@@ -11,6 +11,8 @@ import {
   parseModelJson,
   analyzeFoodPhoto,
   testConnection,
+  applyFoodCorrections,
+  REF_OBJECT_PROMPT_LINE,
 } from '../js/vision.js';
 import { FOODS, searchFoods, findFood, calibrateItems, foodUnits } from '../js/foods.js';
 
@@ -791,6 +793,120 @@ test('v1.6：份量单位覆盖只/片/把/勺/盒等真实单位，不再只有
 
 test('fileToDataUrl 在无 DOM 的 Node 环境给出中文错误', async () => {
   await rejects(() => fileToDataUrl({ type: 'image/jpeg', size: 1 }), /图片|画布/, '无 DOM 分支');
+});
+
+// ---------------------------------------------------------------- v1.7 本地纠错学习 + 参照物校准
+
+test('参照物提示：默认开启时提示词含参照物说明，关掉时逐字回到原提示词', () => {
+  const on = buildPrompt();
+  const off = buildPrompt({ refHint: false });
+  assert(on.includes(REF_OBJECT_PROMPT_LINE), '默认提示词必须包含参照物说明');
+  for (const token of ['手掌', '饭碗', '硬币', 'grams']) {
+    assert(REF_OBJECT_PROMPT_LINE.includes(token), '参照物说明缺少要点：' + token);
+  }
+  assert(!off.includes('参照物'), '关掉后提示词不应出现参照物说明');
+  const onWithoutRef = on.split('\n').filter((line) => line !== REF_OBJECT_PROMPT_LINE).join('\n');
+  eq(onWithoutRef, off, '除参照物那一行外，提示词其余部分必须逐字不变');
+  assert(off.includes('烹调油') && off.includes('只输出') && off.includes('confidence'), '原有提示词主体仍在');
+});
+
+test('参照物提示：随请求体下发，关掉后请求体不含说明且其余结构不变', () => {
+  const dataUrl = 'data:image/jpeg;base64,AAAA';
+  const onBody = buildRequestBody({ dataUrl });
+  const offBody = buildRequestBody({ dataUrl, refHint: false });
+  const onText = onBody.messages[1].content[1].text;
+  const offText = offBody.messages[1].content[1].text;
+  assert(onText.includes(REF_OBJECT_PROMPT_LINE), '默认请求体应包含参照物说明');
+  assert(!offText.includes('参照物'), '关闭后请求体不应包含参照物说明');
+  eq(offBody.model, onBody.model, 'model 不变');
+  eq(offBody.temperature, onBody.temperature, 'temperature 不变');
+  eq(offBody.messages[0], onBody.messages[0], 'system 消息不变');
+  eq(offBody.messages[1].content[0], onBody.messages[1].content[0], '图片块不变');
+});
+
+test('纠正映射端到端（纯函数）：模拟识别结果 + 映射 → 名字已纠正且营养按库值重算', () => {
+  const parsed = parseModelJson(JSON.stringify({
+    items: [{ name: '鸡蛋', grams: 100, kcal: 999, carb: 1, protein: 1, fat: 1, confidence: 'high' }],
+  }));
+  const out = applyFoodCorrections(parsed.items, [{ from: '鸡蛋', to: '鸭蛋', usedAt: 1 }], 42);
+  const item = out.items[0];
+  const duck = findFood('鸭蛋');
+  assert(duck, '库里应有鸭蛋');
+  eq(item.name, '鸭蛋', '名字被纠正');
+  eq(item.correctedFrom, '鸡蛋', '带上识别出的原名');
+  eq(item.foodId, duck.id, '按纠正后的食物查库');
+  eq(item.kcal, Math.round(duck.per100g.kcal), 'kcal 按鸭蛋重算，不是模型给的 999');
+  close(item.protein, duck.per100g.protein, '蛋白质按鸭蛋库值');
+  eq(item.correctionMiss, undefined, '命中库时不带 correctionMiss');
+  eq(out.corrections[0].usedAt, 42, '采用后刷新最近使用时间');
+});
+
+test('纠正映射：纠正后的名字库里查不到 → 保留原值 + correctionMiss 标记，不崩', () => {
+  const parsed = parseModelJson(JSON.stringify({
+    items: [{ name: '鸡蛋', grams: 100, kcal: 143, carb: 1.5, protein: 12, fat: 9 }],
+  }));
+  const out = applyFoodCorrections(parsed.items, [{ from: '鸡蛋', to: '外星食物xyz', usedAt: 1 }], 7);
+  const item = out.items[0];
+  eq(item.name, '外星食物xyz', '名字仍然采用用户的纠正');
+  eq(item.correctedFrom, '鸡蛋');
+  eq(item.correctionMiss, true, '查不到库时的标记');
+  eq(item.foodId, undefined, '没有 foodId');
+  eq(item.kcal, 143, '保留模型原值 kcal');
+  close(item.protein, 12, '保留模型原值蛋白质');
+  eq(item.grams, 100, '克数不变');
+});
+
+test('纠正映射：不同原名互不影响，大小写/前后空格都能命中', () => {
+  const parsed = parseModelJson(JSON.stringify({
+    items: [{ name: '鸡蛋', grams: 50 }, { name: '菠菜', grams: 100 }],
+  }));
+  const out = applyFoodCorrections(parsed.items, [{ from: ' 鸡蛋 ', to: '鸭蛋', usedAt: 1 }], 2);
+  eq(out.items[0].name, '鸭蛋', '命中的那条改名');
+  eq(out.items[1].name, '菠菜', '没映射的那条原样');
+  eq(out.items[1].correctedFrom, undefined, '没映射的条目不加原名标记');
+
+  const upper = applyFoodCorrections([{ name: 'BIG MAC', grams: 200, kcal: 500 }], [{ from: 'big mac', to: '巨无霸', usedAt: 1 }], 3);
+  eq(upper.items[0].name, '巨无霸', '大小写不同也能命中');
+  eq(upper.items[0].correctedFrom, 'BIG MAC', '原名保留用户看到的写法');
+});
+
+test('analyzeFoodPhoto：注入纠正映射后返回纠正名与库值，并回传更新后的映射表（假 fetch）', async () => {
+  const fetchImpl = async () => jsonResponse({ choices: [{ message: { content: ITEM_CONTENT } }] });
+  const out = await analyzeFoodPhoto({ dataUrl: 'data:image/jpeg;base64,AAAA' }, {
+    apiKey: 'k',
+    fetchImpl,
+    corrections: [{ from: '米饭', to: '蛋炒饭', usedAt: 5 }],
+  });
+  const fried = findFood('蛋炒饭');
+  assert(fried, '库里应有蛋炒饭');
+  eq(out.items[0].name, '蛋炒饭', '返回的是纠正后的名字');
+  eq(out.items[0].foodId, fried.id, '按纠正后的食物校准');
+  eq(out.items[0].kcal, Math.round(fried.per100g.kcal * 2), '200g 按库值重算');
+  assert(Array.isArray(out.corrections), '回传更新后的映射表');
+  eq(out.corrections[0].to, '蛋炒饭', '映射表里仍是这条纠正');
+  assert(out.corrections[0].usedAt > 5, '采用后 usedAt 被刷新（严格大于写入时间）');
+});
+
+test('analyzeFoodPhoto：不传纠正映射时结果形状不变（没有纠正标记）', async () => {
+  const fetchImpl = async () => jsonResponse({ choices: [{ message: { content: ITEM_CONTENT } }] });
+  const out = await analyzeFoodPhoto({ dataUrl: 'data:image/jpeg;base64,AAAA' }, { apiKey: 'k', fetchImpl });
+  eq(out.items[0].name, '米饭');
+  assert(!('correctedFrom' in out.items[0]), '不该凭空多出 correctedFrom');
+  assert(!('correctionMiss' in out.items[0]), '不该凭空多出 correctionMiss');
+  eq(out.corrections, undefined, '没传映射时不回传映射表');
+});
+
+test('analyzeFoodPhoto：refHint=false 时请求体不含参照物说明，默认包含（假 fetch 捕获请求）', async () => {
+  const bodies = [];
+  const fetchImpl = async (url, options) => {
+    bodies.push(JSON.parse(options.body));
+    return jsonResponse({ choices: [{ message: { content: ITEM_CONTENT } }] });
+  };
+  await analyzeFoodPhoto({ dataUrl: 'data:image/jpeg;base64,AAAA' }, { apiKey: 'k', fetchImpl, refHint: false });
+  await analyzeFoodPhoto({ dataUrl: 'data:image/jpeg;base64,AAAA' }, { apiKey: 'k', fetchImpl });
+  const textOf = (body) => body.messages[1].content[1].text;
+  assert(!textOf(bodies[0]).includes('参照物'), '显式关掉时请求体不带参照物说明');
+  assert(textOf(bodies[1]).includes(REF_OBJECT_PROMPT_LINE), '默认仍然带参照物说明');
 });
 
 // ---------------------------------------------------------------- runner

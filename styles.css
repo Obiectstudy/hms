@@ -362,6 +362,14 @@ input[type="file"].input { padding-top: 10px; font-size: 13px; }
 }
 .list__item:last-child { border-bottom: none; }
 .list__item--main { min-width: 0; flex: 1; }
+/* 固定高度的滚动列表（体重页历史记录）：首屏只占一块固定区域，更早的记录滚动查看。
+   高度按「5~6 行」给（每行 ≈ 10px 上下内边距 + 两行文字 ≈ 56px）。 */
+.list--scroll {
+  max-height: 316px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
 .list__item--meta { font-size: 12px; color: var(--text-2); margin-top: 3px; letter-spacing: .1px; overflow-wrap: anywhere; }
 
 .empty { text-align: center; padding: 16px 8px; color: var(--text-2); font-size: 13px; }
@@ -411,6 +419,10 @@ input[type="file"].input { padding-top: 10px; font-size: 13px; }
 
 .macro { gap: 6px; }
 .macro__nums { font-size: 13px; }
+/* 宏量行下方的补充说明（钠是上限型目标：超了说「已超」，没超说「距上限」）。 */
+.macro__note { font-size: 12px; line-height: 1.5; }
+/* 钠行「暂无数据」：占住读数位但不摆出数值的视觉重量（缺数据不是 0，别让它看起来像 0.0）。 */
+.macro__unknown { color: var(--text-2); font-weight: 600; }
 
 /* ---------- 附加块 ---------- */
 
@@ -1054,8 +1066,6 @@ input[type="file"].input { padding-top: 10px; font-size: 13px; }
   to { stroke-dashoffset: 0; }
 }
 
-.bmi-hint { font-size: 12px; line-height: 1.5; color: var(--text-2); }
-
 
 /* ---------- 账号（设置页入口 + 账号页） ---------- */
 
@@ -1388,4 +1398,3 @@ input[type="file"].input { padding-top: 10px; font-size: 13px; }
   /* ghost 本来就是旧页的快照：减弱动效时立刻不可见，等兜底定时器摘掉即可。 */
   .page-ghost { opacity: 0 !important; }
 }
-

@@ -1,6 +1,7 @@
 // DashScope（百炼）OpenAI 兼容模式的视觉识别适配器。
 // 浏览器直连：Key 由调用方从 IndexedDB 读出后传入，本模块不持久化任何凭据。
 import { calibrateItems } from './foods.js';
+import { applyFoodCorrectionNames } from './pure.js';
 
 export const DEFAULT_BASE_URL = 'https://dashscope.aliyuncs.com/compatible-mode/v1';
 export const DEFAULT_MODEL = 'qwen3-vl-plus';
@@ -257,8 +258,17 @@ export const STANDARD_DISHES = [
   '清蒸鲈鱼', '水煮鱼', '白灼虾', '酱牛肉', '蔬菜沙拉', '汉堡', '炸鸡',
 ];
 
-export function buildPrompt() {
-  return [
+// 参照物校准（B）：只在这一行里加「放参照物」的引导，其余提示词一个字都不动 ——
+// 用户没放参照物时照常识别，模型不许因为缺参照物报错或降低质量。
+export const REF_OBJECT_PROMPT_LINE = '10. 画面里如果有参照物（手掌、饭碗、硬币、筷子、手机等常见物品），请先用它的实际尺寸反推食物体积与重量，再据此给出 grams；没有参照物时按常见份量正常估计，不要因此报错、拒答或降低识别精度。';
+
+/**
+ * 识别提示词。refHint 默认 true（= 加入参照物那一行）；
+ * 显式传 false 时逐字回到加这一行之前的原文，方便用户关掉提示。
+ */
+export function buildPrompt(options = {}) {
+  const refHint = !(options && options.refHint === false);
+  const lines = [
     '请分析这张食物照片，完成：',
     '1. 先判断画面主体是一道做好的菜，还是多份分开的食物：',
     '   - 如果是一道成品菜（例如菠菜炒鸡蛋、红烧茄子、青椒土豆丝），只返回这道菜的菜名，作为一项；kind 填 "dish"，unit 填整份（如 "1 盘"）。',
@@ -274,11 +284,13 @@ export function buildPrompt() {
     '7. 成品菜的营养值按「含油烹饪后的整份成品」估算：炒菜要把烹调油算进去（家常炒菜每 100g 约含 5–10g 油），不要用生料相加；grams 是这一份的总重量（常见一份 150–400g）。',
     '8. 碳水/蛋白质/脂肪单位为克，钠单位为毫克，数值都是这一份的实际摄入量。',
     '9. 无法确定克数时给出合理估计，并把 confidence 设为 "low"。',
-    '只输出 {"items":[...]} 这一段 JSON，不要解释文字，不要 Markdown 围栏。',
-  ].join('\n');
+  ];
+  if (refHint) lines.push(REF_OBJECT_PROMPT_LINE);
+  lines.push('只输出 {"items":[...]} 这一段 JSON，不要解释文字，不要 Markdown 围栏。');
+  return lines.join('\n');
 }
 
-export function buildRequestBody({ dataUrl, model } = {}) {
+export function buildRequestBody({ dataUrl, model, refHint } = {}) {
   if (typeof dataUrl !== 'string' || !dataUrl) {
     throw new Error('缺少图片数据，无法构造识别请求。');
   }
@@ -290,7 +302,7 @@ export function buildRequestBody({ dataUrl, model } = {}) {
         role: 'user',
         content: [
           { type: 'image_url', image_url: { url: dataUrl } },
-          { type: 'text', text: buildPrompt() },
+          { type: 'text', text: buildPrompt({ refHint }) },
         ],
       },
     ],
@@ -402,7 +414,34 @@ function extractContent(payload) {
   return '';
 }
 
-export async function analyzeFoodPhoto(input, { apiKey, model, baseUrl, fetchImpl } = {}) {
+/**
+ * 纯函数：本地纠错学习（A）+ 食物库校准，不碰网络也不碰存储。
+ *  1) 按映射把识别出的原名换成用户纠正过的名字（trim + 小写比较，展示保留用户写法）；
+ *  2) 用纠正后的名字重新查库算营养 —— 与识别链路同一把尺子（calibrateItems）；
+ *  3) 纠正后的名字库里查不到时，calibrateItems 会沿用模型给的数值，这里补 correctionMiss 标记，
+ *     界面据此说明「库里没有这个食物，营养值仍是模型原值」，而不是把纠正结果丢掉。
+ * 返回 { items, corrections }：corrections 是刷新过 usedAt 的映射表，调用方决定要不要落库。
+ */
+export function applyFoodCorrections(items, corrections, now = Date.now()) {
+  const mapped = applyFoodCorrectionNames(items, corrections, now);
+  const calibrated = calibrateItems(mapped.items);
+  const fromByName = new Map();
+  for (const item of mapped.items) {
+    if (item && typeof item === 'object' && typeof item.correctedFrom === 'string') {
+      fromByName.set(String(item.name ?? '').trim(), item.correctedFrom);
+    }
+  }
+  const out = calibrated.map((item) => {
+    const original = fromByName.get(String(item.name ?? '').trim());
+    if (!original) return item;
+    const next = { ...item, correctedFrom: original };
+    if (!item.foodId) next.correctionMiss = true;
+    return next;
+  });
+  return { items: out, corrections: mapped.corrections };
+}
+
+export async function analyzeFoodPhoto(input, { apiKey, model, baseUrl, fetchImpl, corrections, refHint } = {}) {
   const key = String(apiKey || '').trim();
   if (!key) {
     const err = new Error('还没有填写 API Key：请到「设置 → 视觉识别」填写后再拍照识别。');
@@ -412,7 +451,7 @@ export async function analyzeFoodPhoto(input, { apiKey, model, baseUrl, fetchImp
   }
   const dataUrl = await resolveDataUrl(input);
   const chosenModel = model || DEFAULT_MODEL;
-  const body = buildRequestBody({ dataUrl, model: chosenModel, baseUrl });
+  const body = buildRequestBody({ dataUrl, model: chosenModel, baseUrl, refHint });
   const doFetch = fetchImpl || globalThis.fetch;
   if (typeof doFetch !== 'function') throw new Error('当前环境不支持网络请求（fetch 不可用）。');
 
@@ -462,15 +501,18 @@ export async function analyzeFoodPhoto(input, { apiKey, model, baseUrl, fetchImp
     throw err;
   }
 
-  let items;
+  let mapped;
   try {
-    items = calibrateItems(parsed.items);
+    mapped = applyFoodCorrections(parsed.items, corrections);
   } catch (err) {
     if (!err.raw) err.raw = content;
     throw err;
   }
 
-  return { items, raw: content, model: payload?.model || chosenModel, usage: payload?.usage };
+  const result = { items: mapped.items, raw: content, model: payload?.model || chosenModel, usage: payload?.usage };
+  // 只有调用方真的给了映射表才回传（视图层据此把刷新后的 usedAt 落库）；没给时结果形状与旧版一致。
+  if (Array.isArray(corrections)) result.corrections = mapped.corrections;
+  return result;
 }
 
 export async function testConnection({ apiKey, model, baseUrl, fetchImpl } = {}) {

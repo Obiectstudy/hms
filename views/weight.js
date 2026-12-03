@@ -166,6 +166,7 @@ function bmiFigure(shape) {
 
 /**
  * BMI 区块：大号数值 + 档位文案 + 上下边界提示 + 分段区间条（带指针）+ 刻度 + 四档小人。
+ * 小人下方不再有解释字样（用户要求删掉那行说明）。
  * 身高或体重缺失 / 非法时返回 null，调用方整块不渲染（不显示 0 / NaN）。
  */
 export function bmiPanel(weightKg, heightCm) {
@@ -247,7 +248,6 @@ export function bmiPanel(weightKg, heightCm) {
     ticks,
     bands,
     figures,
-    el('div', { className: 'bmi-hint', text: '小人对应你的 BMI 区间：线条越宽表示体重越高。切到别的区间时重新描一遍线。' }),
   );
 }
 
@@ -534,7 +534,9 @@ export async function render(root) {
     if (!weights.length) {
       historyCard.appendChild(emptyState('暂无历史记录', '记录第一次体重', focusEntry));
     } else {
-      const list = el('div', { className: 'list' });
+      // 历史记录放进固定高度的滚动容器：行数与内容不变，只是首屏占一块固定的区域
+      // （约 5~6 行），更早的记录滚动查看，不再把整页越撑越长。
+      const list = el('div', { className: 'list list--scroll' });
       for (const w of weights.slice().sort((a, b) => String(b.date).localeCompare(String(a.date)))) {
         const del = el('button', { className: 'btn btn--ghost btn--sm btn--danger', text: '删除' });
         del.addEventListener('click', async () => {

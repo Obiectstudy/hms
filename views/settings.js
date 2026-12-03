@@ -5,7 +5,9 @@ import {
   getProfile, saveProfile, getGoals, saveGoals,
   getSettings, saveSettings, currentAccount, recentWeights,
   exportJSON, exportCSV, importJSON, clearAllData, exportStatus,
+  getVisionPrefs, saveVisionPrefs, getFoodCorrections, saveFoodCorrections,
 } from '../js/store.js';
+import { normalizeVisionPrefs, normalizeFoodCorrections } from '../js/pure.js';
 import { testConnection, MODEL_CANDIDATES, DEFAULT_BASE_URL, DEFAULT_MODEL } from '../js/vision.js';
 import {
   checkForUpdate, clearDismissed, installUpdate, isInstallAvailable,
@@ -143,6 +145,56 @@ export function backupStatusText(status) {
   return `${Math.round(days)} 天前`;
 }
 
+/* ---------------- 识别偏好（拍照辅助）：视图状态 ---------------- */
+
+/**
+ * 「参照物提示」开关的视图状态：布尔与三处文案一起算出来，避免按钮说开、状态行说关。
+ * 入参允许 null / 脏值：一律走 pure.normalizeVisionPrefs 的默认（开），本函数不抛。
+ */
+export function refHintView(rawPrefs) {
+  const { refHint } = normalizeVisionPrefs(rawPrefs);
+  return {
+    refHint,
+    statusText: refHint ? '当前：开' : '当前：关',
+    toggleText: refHint ? '关闭参照物提示' : '打开参照物提示',
+    pressed: refHint ? 'true' : 'false',
+    hintText: refHint
+      ? '拍照识别时会先提示「放个硬币/卡片当参照物」，估克数更准。'
+      : '拍照识别时不再提示参照物，克数全交给模型估。',
+  };
+}
+
+/**
+ * 「纠正记录」的视图状态：条数 = 归一化后真正生效的条数（与识别链路读到的是同一份表）。
+ * 0 条时 canClear=false —— 界面据此把按钮置灰，不留一个点了没反应的按钮。
+ */
+export function correctionsView(rawCorrections) {
+  const count = normalizeFoodCorrections(rawCorrections).length;
+  return {
+    count,
+    countText: `已完成 ${count} 条纠正`,
+    canClear: count > 0,
+    hintText: count > 0
+      ? '识别出的这些名字会优先换成你纠正后的写法；记错了可以清空重来。'
+      : '还没有纠正记录：识别出的名字就按食物库原来的叫法显示。',
+  };
+}
+
+/**
+ * 读两处 meta 再整形；**读取失败一律当「没有」**：一个 meta 读不到不该让整页设置打不开。
+ * reader 可注入，便于单测「读库 reject / 同步抛」两条降级路径（默认就是真的 store 读）。
+ */
+export async function readVisionPanel({
+  readPrefs = getVisionPrefs,
+  readCorrections = getFoodCorrections,
+} = {}) {
+  const [prefs, corrections] = await Promise.all([
+    Promise.resolve().then(readPrefs).catch(() => null),
+    Promise.resolve().then(readCorrections).catch(() => null),
+  ]);
+  return { refHint: refHintView(prefs), corrections: correctionsView(corrections) };
+}
+
 export async function render(root) {
   const [profileRaw, goals, settings, account] = await Promise.all([
     getProfile(), getGoals(), getSettings(),
@@ -151,6 +203,8 @@ export async function render(root) {
   ]);
   const profile = profileRaw || {};
   const currentSettings = settings || {};
+  // 识别偏好：读不到 / 脏值都回落默认（见 readVisionPanel），因此这一行永远不会让整页失败。
+  const visionPanel = await readVisionPanel();
 
   root.appendChild(el('div', { className: 'row row--between' },
     el('div', { className: 'col' },
@@ -521,6 +575,90 @@ export async function render(root) {
     testBtn,
     testResult,
     settingsSave,
+  ));
+
+  // ---- 识别偏好（参照物提示开关 / 纠正记录） ----
+  // 这一区修的是两条单向死路：① 参照物提示点过「不再提示」后 UI 上再没有打开入口（只能清 meta）；
+  // ② 纠正映射记错（例如把「米饭」永久纠正成「蛋炒饭」）后没有清空入口。两个入口都必须能反悔。
+  let refHintState = visionPanel.refHint;
+  let correctionsState = visionPanel.corrections;
+
+  const refHintStatus = el('span', { className: 'muted', text: '' });
+  const refHintHint = el('div', { className: 'muted', text: '' });
+  const refHintBtn = el('button', { className: 'btn btn--ghost btn--block', text: '' });
+  const correctionsCount = el('span', { className: 'muted', text: '' });
+  const correctionsHint = el('div', { className: 'muted', text: '' });
+  const clearCorrectionsBtn = el('button', { className: 'btn btn--ghost btn--block', text: '清空纠正记录' });
+
+  /** 就地重画：不整页 refresh，用户的滚动位置与其它卡片里的输入内容都保住。 */
+  const paintVisionPanel = () => {
+    refHintStatus.textContent = refHintState.statusText;
+    refHintHint.textContent = refHintState.hintText;
+    refHintBtn.textContent = refHintState.toggleText;
+    refHintBtn.setAttribute('aria-pressed', refHintState.pressed);
+    correctionsCount.textContent = correctionsState.countText;
+    correctionsHint.textContent = correctionsState.hintText;
+    // 0 条时置灰：真机上 disabled 的按钮连 click 都不派发，用户不会点到「没反应」的按钮。
+    clearCorrectionsBtn.disabled = !correctionsState.canClear;
+  };
+  paintVisionPanel();
+
+  refHintBtn.addEventListener('click', async () => {
+    if (refHintBtn.disabled) return;
+    refHintBtn.disabled = true;
+    const next = !refHintState.refHint;
+    try {
+      // 双向写：开与关走同一个入口，落库后再用返回值重画（不猜，读回来的是什么就画什么）。
+      refHintState = refHintView(await saveVisionPrefs({ refHint: next }));
+      paintVisionPanel();
+      toast(next ? '已开启参照物提示' : '已关闭参照物提示', 'ok');
+    } catch (err) {
+      toast(`保存失败：${err && err.message ? err.message : err}`, 'error');
+    } finally {
+      refHintBtn.disabled = false;
+    }
+  });
+
+  clearCorrectionsBtn.addEventListener('click', async () => {
+    if (clearCorrectionsBtn.disabled) return;
+    const ok = await confirmDialog({
+      title: '清空纠正记录？',
+      message: `将删除全部 ${correctionsState.count} 条「识别名 → 纠正名」映射，之后拍照识别会回到食物库原来的名字。此操作无法撤销。`,
+      okText: '确认清空',
+    });
+    if (!ok) return;
+    clearCorrectionsBtn.disabled = true;
+    try {
+      await saveFoodCorrections([]);
+      // 读回来再画：条数以库里为准，不靠本地计数器自说自话。
+      correctionsState = correctionsView(await getFoodCorrections().catch(() => null));
+      paintVisionPanel();
+      toast('纠正记录已清空', 'ok');
+    } catch (err) {
+      correctionsState = correctionsView(await getFoodCorrections().catch(() => null));
+      paintVisionPanel();
+      toast(`清空失败：${err && err.message ? err.message : err}`, 'error');
+    }
+  });
+
+  root.appendChild(el('div', { className: 'card col' },
+    el('div', { className: 'card__head', style: { marginBottom: '0' } },
+      el('div', { className: 'card__title', text: '识别偏好' }),
+      el('div', { className: 'muted', text: '这两个都能随时反悔' }),
+    ),
+    el('div', { className: 'row row--between' },
+      el('span', { className: 'label', text: '参照物提示' }),
+      refHintStatus,
+    ),
+    refHintHint,
+    refHintBtn,
+    el('div', { className: 'divider' }),
+    el('div', { className: 'row row--between' },
+      el('span', { className: 'label', text: '纠正记录' }),
+      correctionsCount,
+    ),
+    correctionsHint,
+    clearCorrectionsBtn,
   ));
 
   // ---- 数据 ----
