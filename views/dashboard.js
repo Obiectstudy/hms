@@ -188,7 +188,7 @@ function progressRow({ label, totals, targets, unit, kind, color }) {
  * 数据一律来自 currentDailyTargets()：这里不重算 BM / TDEE，也没有第二套口径。
  */
 function targetCard(targets, dayItems) {
-  const card = el('div', { className: 'card col' },
+  const card = el('div', { className: 'card col card--half' },
     el('div', { className: 'card__head', style: { marginBottom: '0' } },
       el('div', { className: 'card__title', text: '每日目标' }),
     ),
@@ -335,7 +335,7 @@ function sodiumRow(items, targets) {
 function macroCard(intake, dayItems, targets, goals) {
   const grams = targetMacroGrams(targets, goals);
   const t = normalizeDailyTargets(targets);
-  return el('div', { className: 'card col' },
+  return el('div', { className: 'card col card--span2' },
     el('div', { className: 'card__head', style: { marginBottom: '0' } },
       el('div', { className: 'card__title', text: '宏量营养素' }),
     ),
@@ -368,6 +368,8 @@ function statBlock(label, value, unit, motion) {
  * 生产路径不传，走 store.currentDailyTargets()。
  */
 export async function render(root, options = {}) {
+  // 视觉层：只给页面根节点加一个网格类（styles.css 的 .dash-grid），不新增节点、不改顺序。
+  if (root && root.classList && typeof root.classList.add === 'function') root.classList.add('dash-grid');
   const date = localDateStr();
   const injected = options && 'targets' in options ? options.targets : undefined;
   const [summary, goals, weights, settings, exportState, targets] = await Promise.all([
@@ -394,7 +396,7 @@ export async function render(root, options = {}) {
   const net = Number.isFinite(summary.netKcal) ? summary.netKcal : intake.kcal - burned;
   const calorieTarget = Number(goals.calorieTarget) || 1;
 
-  root.appendChild(el('div', { className: 'row row--between' },
+  root.appendChild(el('div', { className: 'row row--between dash-head' },
     el('div', { className: 'col' },
       el('div', { className: 'h1', text: fmtDateCN(date) }),
       el('div', { className: 'muted', text: '今日总览' }),
@@ -428,7 +430,7 @@ export async function render(root, options = {}) {
   const mountCard = (card) => { cards.push(card); root.appendChild(card); };
 
   const remaining = Math.max(0, calorieTarget - net);
-  mountCard(el('div', { className: 'card' },
+  mountCard(el('div', { className: 'card card--span2' },
     el('div', { className: 'card__head' },
       el('div', { className: 'card__title', text: '热量' }),
       el('div', { className: 'pill', text: `目标 ${fmtKcal(calorieTarget)} kcal` }),
@@ -450,7 +452,7 @@ export async function render(root, options = {}) {
 
   // 体重卡：没有数据时给下一步按钮，避免用户看死胡同。
   const stats = weightStats(Array.isArray(weights) ? weights : []);
-  const weightCard = el('div', { className: 'card' },
+  const weightCard = el('div', { className: 'card card--half' },
     el('div', { className: 'card__head' },
       el('div', { className: 'card__title', text: '体重' }),
       el('button', { className: 'btn btn--ghost btn--sm', text: '记录', onClick: () => go('#/weight') }),

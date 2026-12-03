@@ -7084,6 +7084,200 @@ await checkAsync('作息偏移：默认餐次按偏移整体后移，10:30 不�
       });
     });
 
+    // ---- 3.11 视觉体系（OtterLife 参考）：设计令牌 / 卡片网格 / 胶囊 Tab / 进度条回归 ----
+    // 这一节**只新增**断言：既有断言一条都没有改。它盯两件事 ——
+    //   ① 新视觉层真的挂上了（令牌、网格类、胶囊 Tab、设置页分组行）；
+    //   ② 新样式没有把既有结构改坏（card / card__head / bar / ring / 动效契约一个不少）。
+
+    // 本节自带读取器：上面的 cssText / classListOf 都在更内层的作用域里，这里不依赖它们。
+    const fsForVisual = await import('node:fs');
+    const visualCss = fsForVisual.readFileSync(new URL('../styles.css', import.meta.url), 'utf8');
+    const appSource = fsForVisual.readFileSync(new URL('../app.js', import.meta.url), 'utf8');
+    const clsOf = (node) => String(node && node.className ? node.className : '').split(/\s+/).filter(Boolean);
+    const cssBlock = (selector) => {
+      const re = new RegExp('(?:^|\\n)' + selector.split('.').join('\\.') + '\\s*\\{([^}]*)\\}');
+      const m = re.exec(visualCss);
+      return m ? m[1].replace(/\/\*[\s\S]*?\*\//g, '') : null;
+    };
+    const tokenOf = (name) => {
+      const m = new RegExp('--' + name + ':\\s*([^;]+);').exec(visualCss);
+      return m ? m[1].trim().toLowerCase() : null;
+    };
+
+    await checkAsync('视觉体系：OtterLife 设计令牌齐全（主色紫 / 渐变底 / 绿 / 橙 / 28px 圆角）', async () => {
+      const expected = [
+        ['brand', '#7b6cf6'],
+        ['brand-2', '#6857e8'],
+        ['brand-soft', '#ede9fe'],
+        ['bg-top', '#f0ebff'],
+        ['bg-bottom', '#e9e5fb'],
+        ['ok', '#22c55e'],
+        ['warn', '#f59e0b'],
+        ['line', '#f0eef8'],
+        ['ring-track', '#f1effa'],
+        ['surface-2', '#f3f2fa'],
+        ['text', '#1f2430'],
+        ['radius', '28px'],
+      ];
+      for (const [name, value] of expected) {
+        assert.equal(tokenOf(name), value, '设计令牌 --' + name + ' 不是参考稿的值（实际 ' + tokenOf(name) + '，期望 ' + value + '）');
+      }
+    });
+
+    await checkAsync('视觉体系：设计令牌真的被引用（改回旧色而没人用等于没改）', async () => {
+      for (const ref of ['var(--brand)', 'var(--brand-2)', 'var(--brand-ink)', 'var(--brand-soft)', 'var(--bg-top)', 'var(--bg-bottom)', 'var(--line)', 'var(--ring-track)', 'var(--surface-2)', 'var(--radius)']) {
+        assert.ok(visualCss.includes(ref), '设计令牌 ' + ref + ' 在样式表里一次都没有被引用');
+      }
+      assert.ok(/linear-gradient\(\s*180deg[^)]*var\(--bg-top\)[^)]*var\(--bg-bottom\)/.test(visualCss), '页面底色不是 --bg-top → --bg-bottom 的 180deg 渐变');
+      const cardBody = cssBlock('.card');
+      assert.ok(cardBody, 'styles.css 里找不到 .card 规则');
+      assert.ok(/border-radius:\s*var\(--radius\)/.test(cardBody), '.card 的圆角没有引用 --radius：' + cardBody.trim().slice(0, 120));
+      assert.equal(/box-shadow:\s*var\(--shadow\)/.test(cardBody), false, '卡片又用上了 --shadow 投影（设计要求几乎无阴影、靠底色对比）');
+    });
+
+    await checkAsync('视觉体系：次要文字令牌 --text-dim 存在（按 ≥4.5:1 取深灰，不退回浅灰）', async () => {
+      assert.ok(/--text-dim:\s*#[0-9A-Fa-f]{6};/.test(visualCss), 'styles.css 里没有 --text-dim 这个次要文字令牌');
+      const dim = tokenOf('text-dim');
+      assert.ok(/^#[0-9a-f]{6}$/.test(dim || ''), '--text-dim 不是 6 位十六进制色：' + dim);
+      assert.equal(/--text-2:\s*var\(--text-dim\)/.test(visualCss), true, '--text-2 没有指向 --text-dim（两套灰会各自漂移）');
+      // 说明：本套件没有 CSS 引擎，算不了真实对比度，只能钉住取值不退回低对比度的浅灰。
+      assert.notEqual(dim, '#9ca3af', '--text-dim 退回了 #9CA3AF（白卡上只有 2.5:1，低于 4.5:1 的门槛）');
+    });
+
+    await checkAsync('视觉体系：今日页根节点挂上双列网格，4 张卡仍是 .card（2 张整行 + 2 张半宽）', async () => {
+      await withStorage(async () => {
+        clearOverlays();
+        await accountsMod.ensureDefaultAccount();
+        const root = await renderView('dashboard');
+        assert.ok(clsOf(root).includes('dash-grid'), '今日页根节点没有挂 .dash-grid：双列网格不会生效');
+        const cards = byClass(root, 'card');
+        assert.equal(cards.length, 4, '今日页 .card 数量变了（既有类名不许改）：' + cards.length);
+        assert.equal(byClass(root, 'card--span2').length, 2, '整行铺满的卡片不是 2 张（热量 / 宏量营养素）');
+        assert.equal(byClass(root, 'card--half').length, 2, '半宽并排的卡片不是 2 张（每日目标 / 体重）');
+        assert.equal(cards.filter((c) => clsOf(c).includes('dash-grid')).length, 0, '网格类挂错了节点：它只能挂在页面根节点上');
+      });
+    });
+
+    await checkAsync('视觉体系回归：今日页卡片结构未变（卡是页面直接子节点、card__head 是卡的直接子节点）', async () => {
+      await withStorage(async () => {
+        clearOverlays();
+        await accountsMod.ensureDefaultAccount();
+        const root = await renderView('dashboard');
+        const directCards = (root.childNodes || []).filter((n) => n && clsOf(n).includes('card'));
+        assert.equal(directCards.length, 4, '卡片不再是页面根节点的直接子节点（加网格不许搬节点）：' + directCards.length);
+        for (const card of directCards) {
+          const head = (card.childNodes || []).find((n) => n && clsOf(n).includes('card__head'));
+          assert.ok(head, '有卡片丢了直接子节点 .card__head：' + card.textOf().slice(0, 60));
+          const title = (head.childNodes || []).find((n) => n && clsOf(n).includes('card__title'));
+          assert.ok(title, '.card__head 里没有直接子节点 .card__title：' + head.textOf().slice(0, 60));
+        }
+      });
+    });
+
+    await checkAsync('视觉体系回归：进度条 .bar / .bar__fill 结构与尺寸仍是旧的（8px 轨道、999px 圆角）', async () => {
+      const barBody = cssBlock('.bar');
+      assert.ok(barBody, 'styles.css 里没有 .bar 规则');
+      assert.ok(/height:\s*8px/.test(barBody), '.bar 轨道高度不是 8px：' + barBody.trim().slice(0, 120));
+      assert.ok(/border-radius:\s*999px/.test(barBody), '.bar 轨道不是 999px 圆角：' + barBody.trim().slice(0, 120));
+      assert.ok(/background:\s*var\(--ring-track\)/.test(barBody), '.bar 轨道没有用 --ring-track 底色');
+      assert.ok(cssBlock('.bar__fill'), 'styles.css 里没有 .bar__fill 规则');
+      await withStorage(async () => {
+        clearOverlays();
+        await accountsMod.ensureDefaultAccount();
+        const root = await renderView('dashboard');
+        const bars = byClass(root, 'bar');
+        // 碳水 / 蛋白质 / 脂肪三行永远有进度条；钠与纤维只在数据齐备时才画（缺数据不是 0）。
+        assert.ok(bars.length >= 3, '今日页进度条太少（宏量三行都没了？）：' + bars.length);
+        for (const barNode of bars) {
+          const fills = byClass(barNode, 'bar__fill');
+          assert.equal(fills.length, 1, '.bar 下必须有且只有一个 .bar__fill');
+          assert.ok(String(fills[0].style.width || '').endsWith('%'), '.bar__fill 的宽度不再是百分比终值');
+        }
+      });
+    });
+
+    await checkAsync('视觉体系回归：进度环 .ring 的内部结构未变（svg / track / value / center 一个不少）', async () => {
+      const trackBody = cssBlock('.ring__track');
+      assert.ok(trackBody, 'styles.css 里没有 .ring__track 规则');
+      assert.ok(/stroke:\s*var\(--ring-track\)/.test(trackBody), '.ring__track 的底色没有用 --ring-track');
+      await withStorage(async () => {
+        clearOverlays();
+        await accountsMod.ensureDefaultAccount();
+        const root = await renderView('dashboard');
+        const rings = byClass(root, 'ring');
+        assert.equal(rings.length, 1, '今日页应有且只有一个进度环：' + rings.length);
+        const ringNode = rings[0];
+        assert.equal(byAttrClass(ringNode, 'ring__svg').length, 1, '.ring 里没有 .ring__svg');
+        assert.equal(byAttrClass(ringNode, 'ring__track').length, 1, '.ring 里没有 .ring__track');
+        const ringNum = byClass(ringNode, 'ring__num');
+        assert.equal(ringNum.length, 1, '.ring__center 里没有 .ring__num');
+        // ring() 只在百分比 > 0 时画弧（0 值不留一个孤立圆头），所以这里跟着读数走。
+        const hasArc = Number(ringNum[0].textOf()) > 0;
+        assert.equal(byAttrClass(ringNode, 'ring__value').length, hasArc ? 1 : 0, '弧线存在性与环中心读数不一致（' + ringNum[0].textOf() + '）');
+        assert.equal(byClass(ringNode, 'ring__center').length, 1, '.ring 里没有 .ring__center');
+      });
+    });
+
+    await checkAsync('视觉体系：底部 Tab 栏是白色胶囊，选中项主色实心（类名沿用既有 .tabbar / .tab / .tab--active）', async () => {
+      const innerBody = cssBlock('.tabbar__inner');
+      assert.ok(innerBody, 'styles.css 里没有 .tabbar__inner 规则');
+      assert.ok(/border-radius:\s*999px/.test(innerBody), '.tabbar__inner 不是胶囊（缺 999px 圆角）');
+      assert.ok(/grid-auto-flow:\s*column/.test(innerBody), '.tabbar__inner 没有按项数自适应列（grid-auto-flow: column）');
+      assert.ok(/background:\s*var\(--surface\)/.test(innerBody), '.tabbar__inner 不是白底胶囊');
+      const tabBody = cssBlock('.tab');
+      assert.ok(tabBody, 'styles.css 里没有 .tab 规则');
+      assert.ok(/font-size:\s*12px/.test(tabBody), '.tab 不是 12px 文字');
+      const activeBody = cssBlock('.tab--active');
+      assert.ok(activeBody, 'styles.css 里没有 .tab--active 规则');
+      assert.ok(/background:\s*var\(--brand-2\)/.test(activeBody), '选中态不是主色实心（缺 background: var(--brand-2)）');
+      assert.ok(/color:\s*var\(--on-brand\)/.test(activeBody), '选中态文字不是 --on-brand');
+      assert.ok(/font-weight:\s*700/.test(activeBody), '选中态文字没有加粗');
+    });
+
+    await checkAsync('视觉体系回归：app.js 的 Tab 契约没被动过（找 .tab、切 tab--active）', async () => {
+      const appText = appSource;
+      assert.ok(appText.includes("document.querySelectorAll('.tab')"), 'app.js 不再按 .tab 找节点：胶囊样式就挂不上');
+      assert.ok(appText.includes("classList.toggle('tab--active'"), 'app.js 不再切换 .tab--active：选中态失效');
+      assert.ok(appText.includes("'page fade-in hms-page-enter'"), 'app.js 的页面容器类名被改了（过渡与样式都依赖它）');
+    });
+
+    await checkAsync('视觉体系：设置页换成「分组白卡 + 图标行 + 右箭头」（卡片仍叫 .card）', async () => {
+      await withStorage(async () => {
+        clearOverlays();
+        await accountsMod.ensureDefaultAccount();
+        const root = await renderView('settings');
+        assert.ok(byClass(root, 'set-group').length >= 3, '设置页没有分组白卡（.set-group）：' + byClass(root, 'set-group').length);
+        assert.ok(byClass(root, 'set-row').length >= 2, '设置页没有图标行（.set-row）：' + byClass(root, 'set-row').length);
+        assert.ok(byClass(root, 'set-row--link').length >= 1, '设置页没有带右箭头的行（.set-row--link）');
+        assert.ok(byClass(root, 'card').length >= 5, '设置页卡片丢了 .card：' + byClass(root, 'card').length);
+        const row = byClass(root, 'set-row')[0];
+        assert.equal(row.textOf().includes(String.fromCharCode(8250)), false, '.set-row 里被塞进了字面箭头（应由 ::after 画）');
+        // 设置页 render 里有一条不 await 的 refreshTargets()：等它结算完再离开，别把异步链留到套件收尾之后。
+        await tick(200);
+      });
+    });
+
+    await checkAsync('视觉体系回归：动效契约一个字没改（变量 / 点击手感 / 进度生长 / 入场 / 弧长）', async () => {
+      for (const name of ['--motion-dur-fast:', '--motion-dur:', '--motion-dur-slow:', '--motion-ease:', '--motion-enter-y:', '--motion-press:']) {
+        assert.ok(visualCss.includes(name), '动效变量缺失：' + name);
+      }
+      assert.ok(/\.hms-motion \.btn:active\s*\{[^}]*var\(--motion-press\)/.test(visualCss), '点击手感（.hms-motion .btn:active）被改坏了');
+      assert.ok(/\.hms-motion\.hms-grow-pending \.bar__fill\s*\{\s*transform:\s*scaleX\(0\)/.test(visualCss), '进度条的起点（scaleX(0)）被改坏了');
+      assert.ok(/\.hms-motion \.hms-enter\s*\{\s*animation:\s*hms-enter/.test(visualCss), '卡片错峰入场（.hms-motion .hms-enter）被改坏了');
+      assert.ok(/\.hms-motion \.hms-ring-arc\s*\{\s*animation:\s*hms-ring-grow/.test(visualCss), '环的弧长生长（.hms-ring-arc）被改坏了');
+    });
+
+    await checkAsync('视觉体系回归：prefers-reduced-motion 整批归零仍在文件末尾', async () => {
+      const at = visualCss.lastIndexOf('@media (prefers-reduced-motion: reduce)');
+      assert.ok(at > 0, 'styles.css 里没有 prefers-reduced-motion: reduce 区块');
+      const reduced = visualCss.slice(at);
+      assert.ok(reduced.includes('.hms-motion .hms-ring-arc'), '减弱动效清单里漏了环的终态');
+      assert.ok(reduced.includes('.hms-fold--closed'), '减弱动效清单里漏了折叠终态');
+      assert.ok(reduced.includes('.sheet-backdrop.hms-sheet-out'), '减弱动效清单里漏了弹层退场');
+      assert.ok(at > visualCss.lastIndexOf('@keyframes hms-sheet-out'), '减弱动效区块被挪到了文件中间：后面的新规则会盖掉它');
+    });
+
+
     await checkAsync('动效第二批：设置页接入（卡片错峰 + 页面作用域）', async () => {
       await withStorage(async () => {
         clearOverlays();
@@ -7715,6 +7909,8 @@ await checkAsync('作息偏移：默认餐次按偏移整体后移，10:30 不�
 
       });
     });
+
+
 
   } finally {
     if (urlSnapshot) {

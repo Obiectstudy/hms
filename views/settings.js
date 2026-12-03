@@ -215,7 +215,7 @@ export async function render(root) {
   ));
 
   // ---- 账号（本机多账号的入口，右侧显示当前是谁） ----
-  root.appendChild(el('div', { className: 'card' },
+  root.appendChild(el('div', { className: 'card set-group' },
     el('button', { className: 'account-entry', onClick: () => go('#/account') },
       el('span', { className: 'account-entry__label', text: '账号' }),
       el('span', { className: 'account-entry__value', text: account && account.name ? account.name : '本机' }),
@@ -641,19 +641,19 @@ export async function render(root) {
     }
   });
 
-  root.appendChild(el('div', { className: 'card col' },
+  root.appendChild(el('div', { className: 'card col set-group' },
     el('div', { className: 'card__head', style: { marginBottom: '0' } },
       el('div', { className: 'card__title', text: '识别偏好' }),
       el('div', { className: 'muted', text: '这两个都能随时反悔' }),
     ),
-    el('div', { className: 'row row--between' },
+    el('div', { className: 'row row--between set-row' },
       el('span', { className: 'label', text: '参照物提示' }),
       refHintStatus,
     ),
     refHintHint,
     refHintBtn,
     el('div', { className: 'divider' }),
-    el('div', { className: 'row row--between' },
+    el('div', { className: 'row row--between set-row' },
       el('span', { className: 'label', text: '纠正记录' }),
       correctionsCount,
     ),
@@ -773,7 +773,7 @@ export async function render(root) {
 
   refreshBackupLine();
 
-  root.appendChild(el('div', { className: 'card col' },
+  root.appendChild(el('div', { className: 'card col set-group' },
     el('div', { className: 'card__head', style: { marginBottom: '0' } },
       el('div', { className: 'card__title', text: '数据' }),
       el('div', { className: 'muted', text: '全部在本机' }),
@@ -854,9 +854,9 @@ export async function render(root) {
     }
   };
 
-  root.appendChild(el('div', { className: 'card col' },
+  root.appendChild(el('div', { className: 'card col set-group' },
     el('div', { className: 'card__title', text: '关于' }),
-    el('div', { className: 'row row--between' }, el('span', { className: 'label', text: '版本' }), el('span', { className: 'muted', text: buildVersionLabel() })),
+    el('div', { className: 'row row--between set-row set-row--link' }, el('span', { className: 'label', text: '版本' }), el('span', { className: 'muted', text: buildVersionLabel() })),
     el('button', { className: 'btn btn--ghost btn--block', text: '检查更新', onClick: checkUpdateNow }),
     updateResult,
     el('div', { className: 'divider' }),
