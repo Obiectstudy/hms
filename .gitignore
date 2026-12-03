@@ -10,3 +10,7 @@ undefined/
 # 构建产物与截图（不进仓库）
 release/
 shots/
+
+# 文件夹图标（本机显示配置，不进仓库）
+.foldericon/
+desktop.ini

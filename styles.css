@@ -1412,6 +1412,119 @@ input[type="file"].input { padding-top: 10px; font-size: 13px; }
 .ex-summary__dot--4 { background: var(--brand-deep); }
 .ex-summary__meta { font-size: 12px; }
 
+/* ---------- 健身页：动作 / 器械库 + 详解弹层（示意图全部内联 SVG） ---------- */
+
+/* 动作 / 器械 两段切换：白底胶囊内两段，选中段主色实心（与 .tab--active 同一套对比度口径）。 */
+.gym-seg {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 4px;
+  padding: 4px;
+  min-width: 0;
+  background: var(--surface);
+  border-radius: 999px;
+}
+.gym-seg__btn {
+  min-width: 0;
+  min-height: 40px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: color .18s ease, background-color .18s ease;
+}
+.gym-seg__btn.is-active { background: var(--brand-2); color: var(--on-brand); }
+
+/* 搜索框：沿用 .input 的底 / 圆角 / 焦点态，只负责撑满一行。 */
+.gym-search { width: 100%; }
+
+/* 筛选 chips：横向一排，选中态主色实心。 */
+.gym-chips { gap: 8px; }
+.gym-chip {
+  min-height: 36px;
+  padding: 6px 14px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.gym-chip.is-active { background: var(--brand-2); color: var(--on-brand); }
+
+.gym-caption { font-size: 12px; padding: 0 2px; }
+
+/* 列表：卡片式条目（白底 + 20px 圆角）＝ 示意图 + 名称 + 标签 + 箭头。 */
+.gym-list { display: flex; flex-direction: column; gap: 10px; }
+.gym-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 12px 14px;
+  border: 0;
+  border-radius: 20px;
+  background: var(--surface);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: transform .08s ease, background-color .15s ease;
+}
+.gym-item:active { transform: scale(.99); background: var(--brand-soft); }
+.gym-item__icon {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 14px;
+  background: var(--brand-soft);
+  color: var(--brand-ink);
+}
+.gym-icon { display: block; width: 28px; height: 28px; }
+.gym-item__main { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1; }
+.gym-item__name { font-size: 15px; font-weight: 700; letter-spacing: -.01em; overflow-wrap: anywhere; }
+.gym-item__tags { display: flex; flex-wrap: wrap; gap: 4px; }
+.gym-item__meta { font-size: 12px; color: var(--text-2); }
+.gym-item__chev { flex: none; color: var(--text-2); font-size: 20px; line-height: 1; }
+
+/* 条目 / 弹层里的 pill 收一档：三四个标签也要能挤在一行里不顶开名字。 */
+.gym-item__tags .pill, .gym-sheet__tags .pill { padding: 2px 8px; font-size: 11px; }
+.pill--group { background: var(--brand-soft); color: var(--brand-ink); }
+
+/* 详解弹层正文 */
+.gym-sheet { display: flex; flex-direction: column; gap: 14px; }
+.gym-sheet__hero { display: flex; align-items: center; gap: 12px; }
+.gym-sheet__art {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 64px;
+  height: 64px;
+  border-radius: 20px;
+  background: var(--brand-soft);
+  color: var(--brand-ink);
+}
+.gym-sheet__art .gym-icon { width: 40px; height: 40px; }
+.gym-sheet__tags { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.gym-sheet__sec { display: flex; flex-direction: column; gap: 6px; }
+.gym-sheet__h { font-size: 13px; font-weight: 700; color: var(--brand-ink); }
+.gym-sheet__list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.gym-sheet__li { font-size: 13px; line-height: 1.55; color: var(--text); }
+/* 常见错误 / 安全要点：换成警示色文字（白底 5.93:1），与「要领」区分开。 */
+.gym-sheet__list--warn .gym-sheet__li { color: var(--warn-ink); }
+.gym-sheet__p { font-size: 13px; line-height: 1.6; color: var(--text); }
+.gym-sheet__alts { display: flex; flex-wrap: wrap; gap: 8px; }
+.gym-alt { min-height: 36px; }
+
 /* ---------- 动效（第一批：进度增长 / 数字滚动 / 错峰入场 / 点击手感） ---------- */
 /*
  * 参数全部集中在这里：改时长 / 改手感只动这一段。

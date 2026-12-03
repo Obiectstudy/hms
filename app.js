@@ -6,6 +6,7 @@ export const ROUTES = {
   'weight': () => import('./views/weight.js'),
   'food': () => import('./views/food.js'),
   'exercise': () => import('./views/exercise.js'),
+  'gym': () => import('./views/gym.js'),
   'water': () => import('./views/water.js'),
   'settings': () => import('./views/settings.js'),
   'account': () => import('./views/account.js'),
@@ -13,7 +14,7 @@ export const ROUTES = {
 };
 
 // 账号页不是高频页面，只从设置页进入，不占底部 tab。
-export const TAB_ROUTES = ['', 'weight', 'food', 'exercise', 'water'];
+export const TAB_ROUTES = ['', 'weight', 'food', 'exercise', 'gym', 'water'];
 
 let renderToken = 0;
 

@@ -8262,6 +8262,281 @@ await checkAsync('作息偏移：默认餐次按偏移整体后移，10:30 不�
 
 
 
+    /* ------------------------------------------------------------------
+     * 健身模块（第 6 个 tab）：路由 / 动作库 / 器械库 / 弹层详解（非跳转）
+     * 数据层 js/gym.js 已由 tests/gym.test.mjs 覆盖，这里只测界面与交互。
+     * ------------------------------------------------------------------ */
+    const gymMod = await import('../views/gym.js');
+    const gymData = await import('../js/gym.js');
+    const gymUiMod = await import('../js/ui.js');
+    const gymFs = await import('node:fs');
+    const gymHtml = gymFs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+    const gymSource = gymFs.readFileSync(new URL('../views/gym.js', import.meta.url), 'utf8');
+    const gymClasses = (n) => String(n && n.className ? n.className : '').split(/\s+/).filter(Boolean);
+    const gymItems = (root) => root.walk().filter((n) => gymClasses(n).includes('gym-item'));
+    const gymSheets = () => dom.body.childNodes.filter((n) => gymClasses(n).includes('sheet-backdrop'));
+    const gymSheet = () => gymSheets().pop() || null;
+    const gymSheetPart = (className) => {
+      const sheet = gymSheet();
+      return sheet ? (sheet.walk().find((n) => gymClasses(n).includes(className)) || null) : null;
+    };
+    const gymSheetTitle = () => { const t = gymSheetPart('sheet__title'); return t ? t.textOf() : ''; };
+    const gymButton = (root, label) => root.walk().find((n) => n.tagName === 'button' && n.textOf() === label) || null;
+    const gymNamed = (root, name) => gymItems(root).find((n) => n.textOf().includes(name)) || null;
+    const gymHit = (root, name) => { const node = gymNamed(root, name); assert.ok(node, '没有找到条目 ' + name); fireClick(node); return node; };
+    const gymCloseSheets = () => { gymUiMod.clearOverlays(); };
+    const gymMakeStorage = () => {
+      const bag = new Map();
+      return {
+        getItem: (k) => (bag.has(k) ? bag.get(k) : null),
+        setItem: (k, v) => { bag.set(k, String(v)); },
+        removeItem: (k) => { bag.delete(k); },
+        clear: () => { bag.clear(); },
+        key: (i) => [...bag.keys()][i] ?? null,
+        get length() { return bag.size; },
+      };
+    };
+    let gymCase = 0;
+
+    await checkAsync('健身：路由 #/gym 可达（ROUTES 有 gym、TAB_ROUTES 第 6 项、refresh() 渲染出健身页）', async () => {
+      const previousStorage = globalThis.localStorage;
+      globalThis.localStorage = gymMakeStorage();
+      const view = new dom.FakeNode('div');
+      const originalGetById = dom.doc.getElementById;
+      const previousHash = globalThis.window.location.hash;
+      dom.doc.getElementById = (id) => (id === 'view' ? view : originalGetById(id));
+      globalThis.window.location.hash = '#/gym';
+      try {
+        const app = await import('../app.js?gymCase=' + (gymCase += 1));
+        assert.equal(typeof app.ROUTES.gym, 'function', 'ROUTES 里没有 gym 路由');
+        assert.equal(app.TAB_ROUTES.length, 6, 'TAB_ROUTES 不是 6 项：' + app.TAB_ROUTES.join(','));
+        assert.equal(app.TAB_ROUTES[4], 'gym', '健身不在第 5 个 tab 位：' + app.TAB_ROUTES.join(','));
+        await app.refresh();
+        await tick(60);
+        const text = nodeText(view);
+        assert.ok(text.includes('健身'), 'refresh() 没有渲染出健身页：' + text.slice(0, 120));
+        assert.ok(gymItems(view).length >= 1, '健身页没有动作条目');
+        assert.equal(byClass(view, 'gym-seg').length, 1, '健身页没有动作 / 器械切换');
+      } finally {
+        dom.doc.getElementById = originalGetById;
+        globalThis.window.location.hash = previousHash;
+        if (previousStorage === undefined) delete globalThis.localStorage;
+        else globalThis.localStorage = previousStorage;
+      }
+    });
+
+    await checkAsync('健身：底部 6 个 Tab（index.html 里 6 个 .tab，健身指向 #/gym 且图标 aria-hidden）', async () => {
+      const tabs = [...gymHtml.matchAll(/<a class="tab" href="([^"]+)" data-route="([^"]*)"/g)].map((m) => ({ href: m[1], route: m[2] }));
+      assert.equal(tabs.length, 6, 'index.html 里的 tab 数量不是 6：' + JSON.stringify(tabs));
+      const gymTab = tabs.find((t) => t.route === 'gym');
+      assert.ok(gymTab, '底部 tab 里没有 gym 入口：' + JSON.stringify(tabs));
+      assert.equal(gymTab.href, '#/gym', '健身 tab 的 href 不对：' + gymTab.href);
+      // 每个 tab 都要有 aria-hidden 的 svg + 一行标签（第 6 项也不例外）
+      const blocks = gymHtml.split('<a class="tab"').slice(1);
+      assert.equal(blocks.length, 6, 'tab 节点数不对：' + blocks.length);
+      for (const block of blocks) {
+        assert.ok(block.includes('aria-hidden="true"'), 'tab 图标没有 aria-hidden：' + block.slice(0, 80));
+        assert.ok(/<span>[^<]+<\/span>/.test(block), 'tab 没有文字标签：' + block.slice(0, 80));
+      }
+    });
+
+    await checkAsync('健身：动作页渲染（大标题 + 副标题 + 空搜索给热门动作 + 条目可聚焦）', async () => {
+      gymCloseSheets();
+      const root = await renderView('gym');
+      const text = nodeText(root);
+      assert.ok(root.childNodes.length > 0, '根节点没有子元素');
+      assertNoLeak(text, 'gym');
+      assert.ok(text.includes('健身'), '缺少大标题「健身」：' + text.slice(0, 120));
+      assert.ok(text.includes(gymData.EXERCISES.length + ' 个动作'), '副标题没有动作数：' + text.slice(0, 120));
+      assert.ok(text.includes(gymData.EQUIPMENT.length + ' 种器械'), '副标题没有器械数：' + text.slice(0, 120));
+      assert.ok(text.includes('热门动作'), '空搜索没有显示热门：' + text.slice(0, 200));
+      const items = gymItems(root);
+      assert.equal(items.length, 10, '空搜索应显示 10 个热门动作，实际 ' + items.length);
+      assert.ok(items.every((n) => n.tagName === 'button'), '动作条目不是可聚焦的 button');
+      assert.ok(items.some((n) => n.textOf().includes('深蹲')), '热门动作里没有深蹲：' + items.map((n) => n.textOf()).join(' | ').slice(0, 160));
+      // 肌群筛选 chips 用 EXERCISE_GROUPS，选中态走 is-active
+      const chips = byClass(root, 'gym-chip').map((n) => n.textOf());
+      for (const group of gymData.EXERCISE_GROUPS) assert.ok(chips.includes(group), '缺少肌群 chip：' + group);
+      assert.ok(byClass(root, 'gym-chip').filter((n) => n.className.includes('is-active')).length === 1, '默认应只有一个选中的 chip');
+    });
+
+    await checkAsync('健身：肌群 chip 筛选生效（点「腿」只剩腿日动作，再点一次回到全部）', async () => {
+      gymCloseSheets();
+      const root = await renderView('gym');
+      const legChip = byClass(root, 'gym-chip').find((n) => n.textOf() === '腿');
+      assert.ok(legChip, '没有「腿」这个 chip');
+      fireClick(legChip);
+      const items = gymItems(root);
+      const expected = gymData.exercisesByGroup('腿').length;
+      assert.equal(items.length, expected, '腿日动作数不对：' + items.length + ' ≠ ' + expected);
+      assert.ok(items.every((n) => n.textOf().includes('腿')), '筛选后混进了别的肌群：' + items.map((n) => n.textOf()).join(' | ').slice(0, 160));
+      const again = byClass(root, 'gym-chip').find((n) => n.textOf() === '腿');
+      fireClick(again);
+      assert.equal(gymItems(root).length, 10, '再点一次没有回到全部/热门：' + gymItems(root).length);
+    });
+
+    await checkAsync('健身：搜索输入即搜（「卧推」有结果、无结果给空状态）', async () => {
+      gymCloseSheets();
+      const root = await renderView('gym');
+      const input = root.walk().find((n) => n.tagName === 'input');
+      assert.ok(input, '没有搜索框');
+      input.value = '卧推';
+      fireInput(input);
+      const hits = gymItems(root);
+      assert.ok(hits.length >= 2, '「卧推」搜索结果太少：' + hits.length);
+      assert.ok(hits.every((n) => n.textOf().includes('卧推')), '搜索结果里混入了不相关的动作：' + hits.map((n) => n.textOf()).join(' | ').slice(0, 160));
+      assert.ok(nodeText(root).includes('搜到 ' + hits.length), '结果计数没跟着更新：' + nodeText(root).slice(0, 200));
+      input.value = 'zzzz-不存在的动作';
+      fireInput(input);
+      assert.equal(gymItems(root).length, 0, '无结果时不该还有条目');
+      assert.ok(nodeText(root).includes('没有匹配的动作'), '无结果时没有空状态：' + nodeText(root).slice(0, 200));
+    });
+
+    await checkAsync('健身：点动作条目 → openSheet 弹层（不换路由），要领/常见错误/呼吸节奏/替代动作都在', async () => {
+      gymCloseSheets();
+      const root = await renderView('gym');
+      const before = globalThis.window.location.hash;
+      gymHit(root, '杠铃卧推');
+      const sheet = gymSheet();
+      assert.ok(sheet, '点条目后没有弹出 sheet-backdrop 弹层');
+      assert.equal(globalThis.window.location.hash, before, '打开详解时路由被改了（应当是弹层，非跳转）');
+      assert.equal(gymSheetTitle(), '杠铃卧推', '弹层标题不是动作名：' + gymSheetTitle());
+      const text = sheet.textOf();
+      assertNoLeak(text, 'gym(动作弹层)');
+      for (const needle of ['要领', '常见错误', '呼吸节奏', '替代动作', '辅助肌群']) {
+        assert.ok(text.includes(needle), '弹层缺「' + needle + '」：' + text.slice(0, 240));
+      }
+      const exercise = gymData.exerciseById('barbell-bench-press');
+      assert.ok(text.includes(exercise.cues[0]), '要领正文没有渲染：' + text.slice(0, 240));
+      assert.ok(text.includes(exercise.mistakes[0]), '常见错误正文没有渲染：' + text.slice(0, 240));
+      assert.ok(text.includes(exercise.breathing.slice(0, 12)), '呼吸节奏正文没有渲染：' + text.slice(0, 240));
+      // 弹层里的示意图同样是内联 SVG，且对读屏器隐藏
+      const art = byAttrClass(sheet, 'gym-icon');
+      assert.ok(art.length >= 1, '弹层里没有示意图');
+      assert.ok(art.every((n) => n.getAttribute('aria-hidden') === 'true'), '弹层示意图没有 aria-hidden');
+    });
+
+    await checkAsync('健身：替代动作可再跳（弹层内换一条详解，路由不变、弹层数仍是 1）', async () => {
+      gymCloseSheets();
+      const root = await renderView('gym');
+      const before = globalThis.window.location.hash;
+      gymHit(root, '杠铃卧推');
+      const alt = byClass(gymSheet(), 'gym-alt').find((n) => n.textOf() === '哑铃卧推');
+      assert.ok(alt, '弹层里没有「哑铃卧推」替代入口：' + byClass(gymSheet(), 'gym-alt').map((n) => n.textOf()).join(','));
+      fireClick(alt);
+      assert.equal(gymSheetTitle(), '哑铃卧推', '替代动作没有跳到另一条详解：' + gymSheetTitle());
+      assert.ok(gymSheet().textOf().includes('要领'), '新弹层里没有要领');
+      assert.equal(gymSheets().length, 1, '替代跳转后残留了多个弹层：' + gymSheets().length);
+      assert.equal(globalThis.window.location.hash, before, '替代跳转改了路由');
+      // 滚动锁：跳转后新一代弹层仍然锁着；全部关掉后必须回到空串（关一个开一个不能把 body 永久锁死）
+      assert.equal(dom.body.style.overflow, 'hidden', '替代跳转后新弹层没有锁住 body 滚动');
+      gymCloseSheets();
+      assert.equal(dom.body.style.overflow, '', '关闭全部弹层后 body 滚动锁没有释放：' + dom.body.style.overflow);
+    });
+
+    await checkAsync('健身：器械 tab 切换（页面内切换，不换路由；器械 15 种 + 分类 chips）', async () => {
+      gymCloseSheets();
+      const root = await renderView('gym');
+      const before = globalThis.window.location.hash;
+      const seg = gymButton(root, '器械');
+      assert.ok(seg, '没有「器械」切换按钮');
+      fireClick(seg);
+      assert.equal(globalThis.window.location.hash, before, '切到器械库时路由被改了');
+      const items = gymItems(root);
+      assert.equal(items.length, gymData.EQUIPMENT.length, '器械条目数不对：' + items.length);
+      assert.ok(nodeText(root).includes('共 ' + gymData.EQUIPMENT.length + ' 种器械'), '器械计数不对：' + nodeText(root).slice(0, 200));
+      const chips = byClass(root, 'gym-chip').map((n) => n.textOf());
+      for (const category of gymData.EQUIPMENT_CATEGORIES) assert.ok(chips.includes(category), '缺少器械分类 chip：' + category);
+      assert.ok(items.some((n) => n.textOf().includes('史密斯机')), '器械列表里没有史密斯机');
+      const back = gymButton(root, '动作');
+      fireClick(back);
+      assert.equal(gymItems(root).length, 10, '切回动作没有回到热门：' + gymItems(root).length);
+    });
+
+    await checkAsync('健身：器械分类 chip 筛选（有氧器械只剩 3 种）', async () => {
+      gymCloseSheets();
+      const root = await renderView('gym');
+      fireClick(gymButton(root, '器械'));
+      const chip = byClass(root, 'gym-chip').find((n) => n.textOf() === '有氧器械');
+      assert.ok(chip, '没有「有氧器械」chip');
+      fireClick(chip);
+      const items = gymItems(root);
+      const expected = gymData.EQUIPMENT.filter((e) => e.category === '有氧器械').length;
+      assert.equal(items.length, expected, '有氧器械数量不对：' + items.length + ' ≠ ' + expected);
+      assert.ok(items.some((n) => n.textOf().includes('跑步机')), '有氧器械里没有跑步机：' + items.map((n) => n.textOf()).join(' | '));
+    });
+
+    await checkAsync('健身：器械弹层四段齐全（怎么调 / 怎么用 / 安全要点 / 练什么）', async () => {
+      gymCloseSheets();
+      const root = await renderView('gym');
+      fireClick(gymButton(root, '器械'));
+      gymHit(root, '史密斯机');
+      const sheet = gymSheet();
+      assert.ok(sheet, '点器械条目后没有弹出弹层');
+      assert.equal(gymSheetTitle(), '史密斯机', '器械弹层标题不对：' + gymSheetTitle());
+      const text = sheet.textOf();
+      assertNoLeak(text, 'gym(器械弹层)');
+      for (const needle of ['怎么调', '怎么用', '安全要点', '练什么']) {
+        assert.ok(text.includes(needle), '器械弹层缺「' + needle + '」：' + text.slice(0, 260));
+      }
+      const equipment = gymData.equipmentById('smith-machine');
+      assert.ok(text.includes(equipment.setup[0]), '怎么调正文没有渲染：' + text.slice(0, 260));
+      assert.ok(text.includes(equipment.usage[0]), '怎么用正文没有渲染：' + text.slice(0, 260));
+      assert.ok(text.includes(equipment.safety[0]), '安全要点正文没有渲染：' + text.slice(0, 260));
+      for (const target of equipment.targets) assert.ok(text.includes(target), '练什么里缺：' + target);
+    });
+
+    await checkAsync('健身：未知 id 不崩（openExerciseDetail / openEquipmentDetail 返回 null，不弹空弹层）', async () => {
+      gymCloseSheets();
+      assert.equal(gymMod.openExerciseDetail('no-such-exercise'), null, '未知动作 id 没有返回 null');
+      assert.equal(gymMod.openEquipmentDetail('no-such-equipment'), null, '未知器械 id 没有返回 null');
+      assert.equal(gymSheets().length, 0, '未知 id 也弹出了弹层');
+      // 兜底示意图：没配图的肌群 / 分类照样返回一张可渲染的 svg
+      for (const key of ['不存在的肌群', '', null]) {
+        const svg = gymMod.exerciseIllustration(key);
+        assert.equal(svg.tagName, 'svg', '兜底示意图不是 svg：' + key);
+        assert.equal(svg.getAttribute('aria-hidden'), 'true', '兜底示意图没有 aria-hidden');
+      }
+      assert.equal(gymMod.equipmentIllustration('不存在的分类').getAttribute('aria-hidden'), 'true', '器械兜底示意图没有 aria-hidden');
+      // 列表侧的脏输入同样不抛：未知肌群 / 未知分类 / 空查询
+      assert.ok(gymMod.exerciseList({ group: '不存在的肌群' }).length > 0, '未知肌群不该把列表清空');
+      assert.equal(gymMod.equipmentList({ category: '不存在的分类' }).length, gymData.EQUIPMENT.length, '未知分类应退回全部器械');
+    });
+
+    await checkAsync('健身：示意图覆盖 8 个肌群 + 3 类器械，且 SVG 全部 aria-hidden', async () => {
+      gymCloseSheets();
+      for (const group of gymData.EXERCISE_GROUPS) {
+        assert.ok(gymMod.EXERCISE_ART_KEYS.includes(group), '肌群没有专属示意图：' + group + '（现有 ' + gymMod.EXERCISE_ART_KEYS.join(',') + '）');
+      }
+      for (const category of gymData.EQUIPMENT_CATEGORIES) {
+        assert.ok(gymMod.EQUIPMENT_ART_KEYS.includes(category), '器械分类没有专属示意图：' + category + '（现有 ' + gymMod.EQUIPMENT_ART_KEYS.join(',') + '）');
+      }
+      const root = await renderView('gym');
+      const icons = byAttrClass(root, 'gym-icon');
+      assert.equal(icons.length, 10, '热门列表里应有 10 张示意图，实际 ' + icons.length);
+      for (const icon of icons) {
+        assert.equal(icon.getAttribute('aria-hidden'), 'true', '列表示意图没有 aria-hidden');
+        assert.equal(icon.getAttribute('viewBox'), '0 0 48 48', '示意图 viewBox 不是 48×48');
+        assert.ok(icon.childNodes.length >= 1, '示意图是空的：没有图元');
+      }
+      // 每个肌群画出来的是不同的图（不是同一个兜底图凑数）
+      const shapesOf = (group) => gymMod.exerciseIllustration(group).childNodes[0].childNodes
+        .map((n) => n.tagName + ':' + (n.getAttribute('d') || (n.getAttribute('x1') || '') + (n.getAttribute('cy') || '')))
+        .join('|');
+      const fingerprints = gymData.EXERCISE_GROUPS.map((group) => shapesOf(group));
+      assert.equal(new Set(fingerprints).size, gymData.EXERCISE_GROUPS.length, '有肌群共用了同一张示意图');
+    });
+
+    await checkAsync('健身：界面层只用内联 SVG（不拼 innerHTML、不引外部资源），示意图走 createElementNS', async () => {
+      assert.equal(/\.innerHTML\s*=/.test(gymSource), false, 'views/gym.js 里出现了 innerHTML 赋值');
+      assert.equal(gymSource.includes('<img'), false, 'views/gym.js 里出现了 <img>');
+      assert.equal(/src\s*=/.test(gymSource), false, 'views/gym.js 里出现了 src= 外链');
+      assert.ok(gymSource.includes('createElementNS'), '示意图不是用 createElementNS 手绘的');
+      assert.ok(gymSource.includes("'aria-hidden': 'true'"), '示意图上没有 aria-hidden');
+      assert.ok(gymSource.includes('openSheet'), '详解没有复用 js/ui.js 的 openSheet 弹层');
+      assert.equal(/await\s+openSheet/.test(gymSource), false, '弹层 Promise 被 await 了：动画会挡住交互');
+    });
+
   } finally {
     if (urlSnapshot) {
       if (typeof urlSnapshot.create === 'function') URL.createObjectURL = urlSnapshot.create;
