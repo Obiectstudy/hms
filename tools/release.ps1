@@ -30,7 +30,7 @@ foreach ($line in Get-Content $gradle) {
 if (-not $code -or -not $name) { throw "cannot read versionCode/versionName from $gradle" }
 Write-Output "versionCode=$code versionName=$name"
 
-$relDir = "C:\Users\Administrator\Desktop\hms-release"
+$relDir = Join-Path $root "release"
 $src = Get-ChildItem (Join-Path $relDir "HMS-*-$name.apk") -ErrorAction SilentlyContinue | Select-Object -First 1
 if (-not $src) { throw "APK for $name not found in $relDir (build it first)" }
 Write-Output ("source APK: " + $src.FullName + "  " + $src.Length + " bytes")

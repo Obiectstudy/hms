@@ -25,7 +25,7 @@ $match = [regex]::Match((Get-Content -Raw (Join-Path $PSScriptRoot 'app\build.gr
 if (-not $match.Success) { throw 'versionName not found in app/build.gradle' }
 $versionName = $match.Groups[1].Value
 
-$outDir = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'hms-release'
+$outDir = Join-Path (Split-Path -Parent $PSScriptRoot) 'release'
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 $final = Join-Path $outDir ("HMS-$cjk-$versionName.apk")
 Copy-Item -LiteralPath $apk -Destination $final -Force

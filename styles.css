@@ -870,6 +870,10 @@ input[type="file"].input { padding-top: 10px; font-size: 13px; }
   align-items: stretch;
   gap: 4px;
   padding: 6px;
+  /* 收口：胶囊宽度只由可用宽度（视口 - 安全区留白）决定，内容再多也不许把它撑宽；
+     圆角外的溢出（长标签、额外项）一律裁掉，绝不越出右边界。 */
+  min-width: 0;
+  overflow: hidden;
   background: var(--surface);
   border-radius: 999px;
   box-shadow: var(--tabbar-shadow);
@@ -883,6 +887,9 @@ input[type="file"].input { padding-top: 10px; font-size: 13px; }
   min-height: 48px;
   padding: 4px 2px;
   border-radius: 999px;
+  /* 5 项等分时每项都可能被压得很窄：显式放开 auto 最小尺寸，项本身不反向撑宽轨道。 */
+  min-width: 0;
+  overflow: hidden;
   color: var(--text-2);
   font-size: 12px;
   font-weight: 600;
@@ -896,6 +903,14 @@ input[type="file"].input { padding-top: 10px; font-size: 13px; }
   stroke-width: 1.9;
   stroke-linecap: round;
   stroke-linejoin: round;
+}
+/* 标签单行显示：项被压窄时用省略号收在项内，不横向挤出胶囊。 */
+.tab span {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .tab:active { background: var(--brand-soft); }
 /* 选中：主色实心 + 文字加粗（实心底用 --brand-2 才有 5.10:1 的白字对比度）。 */
@@ -1334,6 +1349,68 @@ input[type="file"].input { padding-top: 10px; font-size: 13px; }
 }
 /* 设置页的账号入口本来就是整行可点（带 ›），这里只统一高度与左右留白。 */
 .set-group .account-entry { min-height: 52px; }
+
+/* ---------- 运动页：今日记录的模式图 + 消耗量 ---------- */
+
+/* 条目：44px 圆形浅紫底放模式图 → 两行信息（名字/时长 + 辅助行）→ 删除按钮。
+   只新增类名，.list__item / .list__item--main / .list__item--meta 的既有语义一个字没动。 */
+.ex-item { align-items: center; gap: 12px; padding: 12px 0; }
+
+/* 图标底：44px（40~48 区间）、正圆、--brand-soft 浅紫底、主色线条，内容居中。 */
+.ex-item__icon {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 999px;
+  background: var(--brand-soft);
+  color: var(--brand-ink);
+}
+.ex-icon { display: block; width: 26px; height: 26px; }
+
+.ex-item__body { min-width: 0; flex: 1; }
+.ex-item__row { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.ex-item__name { min-width: 0; font-size: 14px; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
+
+/* 消耗量是这一行的视觉重点：20px / 800，比辅助行（12px / 常态字重）明显大一档；
+   数字用主色文字色，靠「大 + 重 + 有色」三重区分，而不是靠加粗一点点。 */
+.ex-item__kcal { flex: none; display: flex; align-items: baseline; gap: 2px; }
+.ex-item__kcal-num {
+  font-size: 20px;
+  font-weight: 800;
+  line-height: 1.1;
+  letter-spacing: -.02em;
+  color: var(--brand-ink);
+  font-variant-numeric: tabular-nums;
+}
+.ex-item__kcal-unit { font-size: 11px; font-weight: 700; color: var(--text-2); }
+.ex-item__meta { font-size: 12px; color: var(--text-2); margin-top: 4px; }
+
+/* 今日合计：按运动种类分布的细圆角条形（8px 轨道 + 999px 圆角，与 .bar 同一套手感）+ 图例。 */
+.ex-summary { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
+.ex-summary__bar {
+  display: flex;
+  gap: 3px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--ring-track);
+  overflow: hidden;
+}
+.ex-summary__seg { display: block; height: 100%; border-radius: 999px; }
+.ex-summary__seg--1 { background: var(--brand); }
+.ex-summary__seg--2 { background: var(--brand-2); }
+.ex-summary__seg--3 { background: var(--brand-3); }
+.ex-summary__seg--4 { background: var(--brand-deep); }
+.ex-summary__legend { display: flex; flex-wrap: wrap; gap: 6px 14px; }
+.ex-summary__chip { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-2); }
+.ex-summary__dot { flex: none; width: 8px; height: 8px; border-radius: 999px; }
+.ex-summary__dot--1 { background: var(--brand); }
+.ex-summary__dot--2 { background: var(--brand-2); }
+.ex-summary__dot--3 { background: var(--brand-3); }
+.ex-summary__dot--4 { background: var(--brand-deep); }
+.ex-summary__meta { font-size: 12px; }
 
 /* ---------- 动效（第一批：进度增长 / 数字滚动 / 错峰入场 / 点击手感） ---------- */
 /*

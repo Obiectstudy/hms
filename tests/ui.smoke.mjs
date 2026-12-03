@@ -4304,6 +4304,304 @@ await checkAsync('作息偏移：默认餐次按偏移整体后移，10:30 不�
       assert.equal((await store.daySummary(today)).exercises.some((row) => row.note === '旧记录'), false, '收尾没有删掉旧记录用例');
     });
 
+    // ---- 3.96 运动页「今日记录」：模式图（内联 SVG）+ 醒目消耗量 ----
+    // 用户需求：「今日记录增加时变成运动模式图画加上消耗量的模式展示」。
+    // 这一节只新增断言：钉住 24 种类型各有专属图、兜底不崩、条目结构与消耗量口径、
+    // 旧记录仍显示中文、图标是装饰（读屏读不到 path 数据）、合计卡与条目求和一致、
+    // 以及「消耗量必须比辅助信息醒目」这条视觉要求（读 styles.css 的字号/字重）。
+    const EX_ICON_NOTE = '图标用例';
+    const exCssText = (await import('node:fs')).readFileSync(new URL('../styles.css', import.meta.url), 'utf8');
+    const exCssBlock = (selector) => {
+      const re = new RegExp('(?:^|\\n)' + selector.split('.').join('\\.') + '\\s*\\{([^}]*)\\}');
+      const hit = re.exec(exCssText);
+      return hit ? hit[1].replace(/\/\*[\s\S]*?\*\//g, '') : null;
+    };
+    const exRows = (root, text) => byClass(root, 'ex-item')
+      .filter((node) => (text ? node.textOf().includes(text) : true));
+    const exDropRows = async (text) => {
+      for (const row of (await store.daySummary(today)).exercises) {
+        if (String(row.note || '') === text) await store.deleteExercise(row.id);
+      }
+    };
+
+    await checkAsync('exercise 今日记录：24 种类型各有专属模式图（非空 SVG，且不是兜底图）', async () => {
+      const view = await import('../views/exercise.js');
+      const values = nutrition.EXERCISE_TYPES.map((t) => t.value);
+      assert.equal(values.length, 24, '前置：运动类型应为 24 种：' + values.length);
+      assert.deepEqual(view.exerciseIconKeys().slice().sort(), values.slice().sort(), '图标表与 EXERCISE_TYPES 不是一一对应（漏配或多配）');
+
+      for (const value of values) await store.logExercise({ date: today, type: value, minutes: 10, kcalBurned: 10, note: EX_ICON_NOTE });
+      const root = await renderView('exercise');
+      const rows = exRows(root, EX_ICON_NOTE);
+      assert.equal(rows.length, 24, '24 条记录没有各自渲染成一行：' + rows.length);
+      const seen = [];
+      for (const row of rows) {
+        const value = row.getAttribute('data-type');
+        seen.push(value);
+        const slot = byClass(row, 'ex-item__icon')[0];
+        assert.ok(slot, 'type=' + value + ' 的条目没有图标位');
+        assert.equal(slot.getAttribute('data-icon'), value, 'type=' + value + ' 用的不是自己的模式图（实际 ' + slot.getAttribute('data-icon') + '）');
+        const svgs = row.walk().filter((n) => n.tagName === 'svg');
+        assert.equal(svgs.length, 1, 'type=' + value + ' 的条目应有且只有一张内联 SVG：' + svgs.length);
+        const drawn = svgs[0].walk().filter((n) => n !== svgs[0] && ['g', 'path', 'circle', 'line', 'ellipse', 'rect', 'polyline'].includes(n.tagName));
+        assert.ok(drawn.length >= 2, 'type=' + value + ' 的 SVG 是空的（只有一层壳）：' + drawn.length);
+      }
+      assert.deepEqual(seen.slice().sort(), values.slice().sort(), '有类型没有渲染出来');
+      await exDropRows(EX_ICON_NOTE);
+      assert.equal((await store.daySummary(today)).exercises.some((row) => row.note === EX_ICON_NOTE), false, '收尾没有清掉图标用例');
+    });
+
+    await checkAsync('exercise 今日记录：未知类型回落「其他」模式图，不崩也不留空', async () => {
+      const view = await import('../views/exercise.js');
+      assert.equal(view.exerciseIconKey('kayak-2027'), 'other', '没配图的类型应落到兜底的 other');
+      assert.equal(view.exerciseIconKey(''), 'other', '空 type 应落到兜底');
+      assert.equal(view.exerciseIconKey(null), 'other', 'null type 应落到兜底');
+      assert.equal(view.exerciseIconKey(undefined), 'other', 'undefined type 应落到兜底');
+      const fallback = view.exerciseIcon('kayak-2027');
+      assert.ok(fallback.childNodes.length > 0, '兜底图标的 SVG 是空的');
+      assert.ok(fallback.walk().some((n) => ['path', 'circle'].includes(n.tagName)), '兜底图标没有任何图元');
+
+      await store.logExercise({ date: today, type: 'kayak-2027', minutes: 20, kcalBurned: 88, note: EX_ICON_NOTE });
+      try {
+        const root = await renderView('exercise');
+        const row = exRows(root, EX_ICON_NOTE)[0];
+        assert.ok(row, '未知类型的记录没有渲染出来');
+        assert.equal(byClass(row, 'ex-item__icon')[0].getAttribute('data-icon'), 'other', '未知类型没有用兜底图');
+        assert.ok(row.walk().some((n) => n.tagName === 'svg' && n.childNodes.length > 0), '未知类型的条目留了空白图标');
+        assert.ok(byClass(row, 'ex-item__name')[0].textOf().includes('运动'), '未知类型没有回落成「运动」：' + byClass(row, 'ex-item__name')[0].textOf());
+        assert.ok(nodeText(row).includes('−88'), '未知类型条目的消耗量不对：' + nodeText(row));
+      } finally {
+        await exDropRows(EX_ICON_NOTE);
+      }
+    });
+
+    await checkAsync('exercise 今日记录：一条 = 模式图 + 中文名 + 时长 + 消耗量 + 删除', async () => {
+      const root = await renderView('exercise');
+      const row = exRows(root, SEED.burnedLabel)[0];
+      assert.ok(row, '种子记录（jog / 慢跑）没有渲染成 .ex-item');
+      assert.ok(String(row.className).split(/\s+/).includes('list__item'), '条目丢了既有类名 list__item');
+      assert.equal(byClass(row, 'ex-item__icon').length, 1, '条目没有图标位');
+      const name = byClass(row, 'ex-item__name')[0];
+      assert.ok(name, '条目没有名称行');
+      assert.equal(name.textOf(), '跑步 · 30 分钟', '名称行应是「类型 · 时长」：' + name.textOf());
+      const kcal = byClass(row, 'ex-item__kcal-num')[0];
+      assert.ok(kcal, '条目没有消耗量数值');
+      assert.equal(kcal.textOf(), '−' + SEED.burned, '消耗量数值不对：' + kcal.textOf());
+      assert.equal(byClass(row, 'ex-item__kcal-unit')[0].textOf(), 'kcal', '消耗量没有单位');
+      assert.equal(byClass(row, 'list__item--main').filter((n) => n === byClass(row, 'list__item--main')[0]).length, 1, '条目丢了 .list__item--main');
+      assert.ok(findButton(row, '删除'), '条目丢了删除按钮');
+      // 图标在名字左边、消耗量在名字同一行的右侧
+      const kids = row.childNodes.filter((n) => n && String(n.className).split(/\s+/).includes('ex-item__icon'));
+      assert.equal(kids.length, 1, '图标的直接父节点不是条目本身');
+      const line = byClass(row, 'ex-item__row')[0];
+      assert.ok(line, '条目没有名字/消耗量的同一行容器');
+      assert.equal(byClass(line, 'ex-item__name').length, 1, '名称不在同一行里');
+      assert.equal(byClass(line, 'ex-item__kcal-num').length, 1, '消耗量不在同一行里');
+    });
+
+    await checkAsync('exercise 今日记录：消耗量文本 = estimateBurn 的估算值，档位进「强度：」行', async () => {
+      const burn = nutrition.estimateBurn({ type: 'swim', minutes: 45, weightKg: SEED.weightKg, intensity: 'fast' });
+      assert.ok(burn > 0, '前置：估算值应为正：' + burn);
+      await store.logExercise({ date: today, type: 'swim', minutes: 45, kcalBurned: burn, intensity: 'fast', note: EX_ICON_NOTE });
+      try {
+        const root = await renderView('exercise');
+        const row = exRows(root, EX_ICON_NOTE)[0];
+        assert.equal(byClass(row, 'ex-item__kcal-num')[0].textOf(), '−' + burn, '消耗量没有用 estimateBurn 的结果：' + byClass(row, 'ex-item__kcal-num')[0].textOf() + ' / 期望 ' + burn);
+        assert.equal(byClass(row, 'ex-item__name')[0].textOf(), '游泳 · 45 分钟', '名称行与时长不对：' + byClass(row, 'ex-item__name')[0].textOf());
+        const meta = byClass(row, 'ex-item__meta')[0];
+        assert.ok(meta, '带档位的记录没有辅助行');
+        assert.ok(meta.textOf().includes('强度：快速'), '辅助行没有「强度：」：' + meta.textOf());
+        assert.ok(nodeText(row).includes('游泳'), '条目没有中文类型名');
+      } finally {
+        await exDropRows(EX_ICON_NOTE);
+      }
+    });
+
+    await checkAsync('exercise 今日记录：旧记录（walk / bike）仍显示中文名，不露英文 type', async () => {
+      await store.logExercise({ date: today, type: 'walk', minutes: 25, kcalBurned: 60, note: EX_ICON_NOTE });
+      await store.logExercise({ date: today, type: 'bike', minutes: 40, kcalBurned: 200, note: EX_ICON_NOTE });
+      try {
+        const root = await renderView('exercise');
+        const rows = exRows(root, EX_ICON_NOTE);
+        assert.equal(rows.length, 2, '旧记录没有各自渲染成一行：' + rows.length);
+        const byType = (value) => rows.find((row) => row.getAttribute('data-type') === value);
+        assert.equal(byClass(byType('walk'), 'ex-item__name')[0].textOf(), '走路 · 25 分钟', '旧 walk 记录没有显示中文名');
+        assert.equal(byClass(byType('bike'), 'ex-item__name')[0].textOf(), '骑行 · 40 分钟', '旧 bike 记录没有显示中文名');
+        const text = nodeText(root);
+        assert.ok(!/walk ·/.test(text) && !/bike ·/.test(text), '列表里漏出了英文 type 值');
+        assert.equal(byClass(byType('walk'), 'ex-item__icon')[0].getAttribute('data-icon'), 'walk', '旧记录的图标位没有按 type 对上');
+        assert.equal(byClass(byType('bike'), 'ex-item__icon')[0].getAttribute('data-icon'), 'bike', '旧骑行记录的图标位没有按 type 对上');
+      } finally {
+        await exDropRows(EX_ICON_NOTE);
+      }
+    });
+
+    await checkAsync('exercise 模式图是装饰：aria-hidden，条目文本里没有 SVG path 数据', async () => {
+      const root = await renderView('exercise');
+      const row = exRows(root, SEED.burnedLabel)[0];
+      const slot = byClass(row, 'ex-item__icon')[0];
+      assert.equal(slot.getAttribute('aria-hidden'), 'true', '图标容器没有 aria-hidden');
+      const svg = row.walk().find((n) => n.tagName === 'svg');
+      assert.ok(svg, '条目里没有 svg');
+      assert.equal(svg.getAttribute('aria-hidden'), 'true', 'svg 没有 aria-hidden');
+      const text = nodeText(row);
+      // path 数据的特征：命令字母紧跟坐标数字（如 M26 / L23.6 / q5.6）。注意别误伤「kcal 18」这种正常文本。
+      assert.ok(!/[MLCQAZmlhtcsqaz]-?\d/.test(text), '条目文本里漏进了 SVG 的 path 数据：' + text);
+      assert.ok(!/d=|viewBox|<path|<svg/.test(text), '条目文本里漏进了 SVG 源码：' + text);
+      assert.ok(text.includes('跑步') && text.includes('30 分钟') && text.includes('kcal'), '去读屏的文本缺信息：' + text);
+      // 图标不许引外部资源：没有 <image>/<use>/<img>，属性里也没有 URL
+      const rowNodes = row.walk();
+      assert.equal(rowNodes.filter((n) => ['image', 'use', 'img'].includes(n.tagName)).length, 0, '图标里出现了外部引用节点');
+      for (const node of rowNodes) {
+        for (const value of Object.values(node.attributes || {})) {
+          assert.ok(!/https?:|\/\/|data:|\.svg|\.png/i.test(String(value)), '图标属性里出现了外部资源：' + value);
+        }
+      }
+    });
+
+    await checkAsync('exercise 今日合计：分布图形存在，且总消耗 = 条目消耗量求和', async () => {
+      const summary = await store.daySummary(today);
+      assert.ok(summary.exercises.length >= 1, '前置：当天应有运动记录');
+      const root = await renderView('exercise');
+      const summaryCard = byClass(root, 'card').find((card) => {
+        const head = (card.childNodes || []).find((n) => n && String(n.className).split(/\s+/).includes('card__head'));
+        const title = head ? head.walk().find((n) => String(n.className).split(/\s+/).includes('card__title')) : null;
+        return title && title.textOf() === '今日合计';
+      });
+      assert.ok(summaryCard, '运动页没有「今日合计」卡');
+      assert.ok(nodeText(summaryCard).includes(String(Math.round(Number(summary.burned) || 0))), '合计卡没有显示总消耗：' + nodeText(summaryCard));
+
+      const burnedNums = byClass(root, 'ex-item__kcal-num').map((n) => Number(String(n.textOf()).replace('−', '')));
+      assert.equal(burnedNums.length, summary.exercises.length, '条目数与库里的记录数不一致：' + burnedNums.length);
+      const total = burnedNums.reduce((a, b) => a + b, 0);
+      assert.equal(total, summary.burned, '条目消耗量之和与 daySummary.burned 不一致：' + total + ' / ' + summary.burned);
+
+      const bar = byClass(summaryCard, 'ex-summary__bar')[0];
+      assert.ok(bar, '合计卡没有按种类分布的汇总条形');
+      assert.equal(bar.getAttribute('aria-hidden'), 'true', '汇总条形是纯图形，应 aria-hidden');
+      const segs = byClass(bar, 'ex-summary__seg');
+      assert.ok(segs.length >= 1, '汇总条形没有任何分段');
+      const widths = segs.map((seg) => Number(String(seg.style.width).replace('%', '')));
+      assert.ok(widths.every((w) => Number.isFinite(w) && w > 0), '分段宽度不是正数：' + widths.join(','));
+      assert.ok(Math.abs(widths.reduce((a, b) => a + b, 0) - 100) < 0.5, '分段宽度之和不是 100%：' + widths.join(','));
+      const dots = byClass(summaryCard, 'ex-summary__dot');
+      assert.ok(dots.length >= 1, '合计卡没有图例圆点序列');
+      assert.ok(nodeText(summaryCard).includes('共 ' + summary.exercises.length + ' 次'), '合计卡没有显示次数：' + nodeText(summaryCard));
+    });
+
+    await checkAsync('exercise 今日记录：删除能力保留（二次确认后真的删掉，列表跟着少一条）', async () => {
+      await store.logExercise({ date: today, type: 'yoga', minutes: 15, kcalBurned: 30, note: EX_ICON_NOTE });
+      let root = await renderView('exercise');
+      const row = exRows(root, EX_ICON_NOTE)[0];
+      assert.ok(row, '前置：待删除的记录没有渲染出来');
+      const before = (await store.daySummary(today)).exercises.length;
+      fireClick(findButton(row, '删除'));
+      await tick(40);
+      const dialog = dom.body.childNodes.filter((n) => String(n.className).split(/\s+/).includes('modal-backdrop')).pop() || null;
+      assert.ok(dialog, '点删除没有出现二次确认');
+      assert.ok(dialog.textOf().includes('瑜伽 · 15 分钟'), '确认框没有说明删的是哪一条：' + dialog.textOf());
+      fireClick(findButton(dialog, '删除'));
+      await tick(220);
+      const after = await store.daySummary(today);
+      assert.equal(after.exercises.length, before - 1, '确认后记录没有被删掉：' + after.exercises.length);
+      assert.equal(after.exercises.some((item) => item.note === EX_ICON_NOTE), false, '删掉的是别的记录');
+      root = await renderView('exercise');
+      assert.equal(exRows(root, EX_ICON_NOTE).length, 0, '删掉的记录还留在列表里');
+    });
+
+    await checkAsync('exercise 模式图：同一 group 内笔触 / viewBox 一致，跨组才换风格', async () => {
+      const view = await import('../views/exercise.js');
+      const byGroup = new Map();
+      for (const type of nutrition.EXERCISE_TYPES) {
+        const svg = view.exerciseIcon(type.value);
+        assert.equal(svg.getAttribute('viewBox'), '0 0 48 48', 'type=' + type.value + ' 的 viewBox 不统一');
+        assert.equal(svg.getAttribute('aria-hidden'), 'true', 'type=' + type.value + ' 的 svg 没有 aria-hidden');
+        const ink = svg.childNodes.find((n) => n.tagName === 'g');
+        assert.ok(ink, 'type=' + type.value + ' 的图标没有笔触层');
+        const brush = {
+          stroke: ink.getAttribute('stroke'),
+          width: ink.getAttribute('stroke-width'),
+          cap: ink.getAttribute('stroke-linecap'),
+          join: ink.getAttribute('stroke-linejoin'),
+        };
+        assert.equal(brush.stroke, 'currentColor', 'type=' + type.value + ' 的线条没走 currentColor（颜色被写死在 SVG 里）');
+        if (!byGroup.has(type.group)) byGroup.set(type.group, []);
+        byGroup.get(type.group).push([type.value, brush]);
+      }
+      for (const [group, list] of byGroup) {
+        const [firstValue, first] = list[0];
+        for (const [value, brush] of list) {
+          assert.deepEqual(brush, first, '「' + group + '」组内笔触不一致：' + value + ' ≠ ' + firstValue);
+        }
+      }
+      const signatures = new Set([...byGroup.values()].map((list) => JSON.stringify(list[0][1])));
+      assert.ok(signatures.size >= 3, '各组笔触几乎一样（分组等于没做）：' + signatures.size);
+    });
+
+    await checkAsync('exercise 模式图：44px 浅紫圆形底 + 居中（CSS 真的写着，不是只挂类名）', async () => {
+      const iconBody = exCssBlock('.ex-item__icon');
+      assert.ok(iconBody, 'styles.css 里没有 .ex-item__icon 规则（只加类名不生效）');
+      const size = Number(/width:\s*(\d+)px/.exec(iconBody)?.[1]);
+      assert.ok(size >= 40 && size <= 48, '图标圆底不在 40~48px：' + size);
+      assert.ok(/height:\s*\d+px/.test(iconBody), '图标圆底没有固定高度：' + iconBody.trim());
+      assert.ok(/border-radius:\s*(999px|50%)/.test(iconBody), '图标底不是圆形：' + iconBody.trim());
+      assert.ok(/background:\s*var\(--brand-soft\)/.test(iconBody), '图标底没有用 --brand-soft 浅紫：' + iconBody.trim());
+      assert.ok(/align-items:\s*center/.test(iconBody) && /justify-content:\s*center/.test(iconBody), '图标没有居中：' + iconBody.trim());
+      const svgBody = exCssBlock('.ex-icon');
+      assert.ok(svgBody, 'styles.css 里没有 .ex-icon 规则');
+      assert.ok(/width:\s*\d+px/.test(svgBody), '.ex-icon 没有尺寸：' + svgBody.trim());
+
+      const root = await renderView('exercise');
+      const slot = byClass(root, 'ex-item__icon')[0];
+      assert.ok(slot, '渲染出来的条目没有 .ex-item__icon');
+      assert.equal(byClass(slot, 'ex-icon').length, 0, 'svg 的 class 走 setAttribute，不该落在 className 上');
+      assert.equal(byAttrClass(slot, 'ex-icon').length, 1, '图标容器里没有 .ex-icon 的 svg');
+    });
+
+    await checkAsync('exercise 消耗量醒目性：字号 / 字重明显大于辅助信息（CSS 层钉死）', async () => {
+      const kcalBody = exCssBlock('.ex-item__kcal-num');
+      const metaBody = exCssBlock('.list__item--meta');
+      assert.ok(kcalBody, 'styles.css 里没有 .ex-item__kcal-num 规则');
+      assert.ok(metaBody, 'styles.css 里没有 .list__item--meta 规则');
+      const kcalSize = Number(/font-size:\s*([\d.]+)px/.exec(kcalBody)?.[1]);
+      const metaSize = Number(/font-size:\s*([\d.]+)px/.exec(metaBody)?.[1]);
+      const kcalWeight = Number(/font-weight:\s*(\d+)/.exec(kcalBody)?.[1] || 400);
+      const metaWeight = Number(/font-weight:\s*(\d+)/.exec(metaBody)?.[1] || 400);
+      assert.ok(kcalSize >= 18, '消耗量字号只有 ' + kcalSize + 'px，不够醒目（应 ≥18px）');
+      assert.ok(kcalSize - metaSize >= 5, '消耗量字号（' + kcalSize + 'px）没有明显大于辅助信息（' + metaSize + 'px）');
+      assert.ok(kcalWeight >= 700, '消耗量字重只有 ' + kcalWeight + '，不够醒目');
+      assert.ok(kcalWeight > metaWeight, '消耗量字重没有大于辅助信息：' + kcalWeight + ' / ' + metaWeight);
+      assert.ok(/color:\s*var\(--brand-ink\)/.test(kcalBody), '消耗量没有用主色文字色区分：' + kcalBody.trim());
+
+      // DOM 层：消耗量与辅助信息是两个不同节点，且各自挂着自己的类名
+      const root = await renderView('exercise');
+      const row = exRows(root, SEED.burnedLabel)[0];
+      assert.equal(byClass(row, 'ex-item__kcal-num').length, 1, '条目里消耗量节点不唯一');
+      assert.equal(byClass(row, 'ex-item__meta').length, 1, '条目里辅助行节点不唯一');
+      assert.notEqual(byClass(row, 'ex-item__kcal-num')[0], byClass(row, 'ex-item__meta')[0], '消耗量与辅助信息是同一个节点');
+    });
+
+    await checkAsync('exercise 今日合计：分布聚合对空 / 坏输入不产出垃圾', async () => {
+      const view = await import('../views/exercise.js');
+      assert.deepEqual(view.exerciseDistribution([]), [], '空列表不该有分布项');
+      assert.deepEqual(view.exerciseDistribution(null), [], 'null 不该崩，也不该有分布项');
+      assert.equal(view.burnedOfItem({ kcalBurned: Infinity }), 0, 'Infinity 应兜底为 0');
+      assert.equal(view.burnedOfItem({ kcalBurned: -5 }), 0, '负数应兜底为 0');
+      assert.equal(view.burnedOfItem({ kcalBurned: 'abc' }), 0, '非数字应兜底为 0');
+      assert.equal(view.burnedOfItem({ kcalBurned: 12.6 }), 13, '小数应取整');
+      const dirty = view.exerciseDistribution([
+        { id: 1, type: null, minutes: 'abc', kcalBurned: Infinity },
+        { id: 2, type: 'jog', minutes: 30, kcalBurned: -5 },
+        { id: 3, type: 'jog', minutes: 30, kcalBurned: 120 },
+      ]);
+      assert.equal(dirty.length, 2, '按类型聚合的组数不对：' + JSON.stringify(dirty));
+      assert.ok(dirty.every((entry) => Number.isFinite(entry.kcal) && entry.kcal >= 0), '坏数据被算进了分布：' + JSON.stringify(dirty));
+      assert.equal(dirty[0].value, 'jog', '消耗最高的组应排在前面');
+      assert.equal(dirty[0].kcal, 120, 'jog 的合计应是 120（−5 与 Infinity 都按 0 处理）');
+      assert.equal(dirty[0].label, '跑步', '分布项的标签应是中文名');
+      assert.equal(dirty[1].key, 'other', '未知类型应落到 other 图标键');
+    });
+
     // ---- 3.97 整日套餐入口：无套餐 + 当天 ≥2 餐也要可达 ----
     await checkAsync('food 整日套餐入口：无套餐且当天 ≥2 餐仍渲染，<2 餐整块不渲染', async () => {
       for (const template of await store.getMealTemplates()) await store.deleteMealTemplate(template.id);
@@ -7232,6 +7530,58 @@ await checkAsync('作息偏移：默认餐次按偏移整体后移，10:30 不�
       assert.ok(/background:\s*var\(--brand-2\)/.test(activeBody), '选中态不是主色实心（缺 background: var(--brand-2)）');
       assert.ok(/color:\s*var\(--on-brand\)/.test(activeBody), '选中态文字不是 --on-brand');
       assert.ok(/font-weight:\s*700/.test(activeBody), '选中态文字没有加粗');
+    });
+
+    // ---- 3.12 底部胶囊栏横向溢出回归（「390 宽度下第 5 个入口不见了」那次事故）----
+    // 只新增断言，既有断言一条都没改。这一节钉住不变量：胶囊宽度只由可用宽度（视口 - 安全区留白）决定。
+    //   ① 胶囊容器收口（min-width: 0 + overflow: hidden），内容再多也撑不宽；
+    //   ② 单个 Tab 放开 auto 最小尺寸，不会反向把轨道顶宽；
+    //   ③ 标签单行省略，长文案不会横向撞出胶囊；
+    //   ④ 横向留白与宽度上限都在小屏可接受区间内。
+    const pxNumbers = (body) => (String(body).match(/(\d+(?:\.\d+)?)px/g) || []).map((v) => parseFloat(v));
+
+    await checkAsync('视觉体系回归：底部胶囊收口（.tabbar__inner 有 min-width: 0 且 overflow: hidden）', async () => {
+      const innerBody = cssBlock('.tabbar__inner');
+      assert.ok(innerBody, 'styles.css 里没有 .tabbar__inner 规则');
+      assert.ok(/min-width:\s*0(px)?\s*;/.test(innerBody), '.tabbar__inner 没有 min-width: 0：内容会反向把胶囊撑宽');
+      assert.ok(/overflow:\s*hidden\s*;/.test(innerBody), '.tabbar__inner 没有 overflow: hidden：溢出的入口会画到胶囊外');
+      assert.equal(/overflow:\s*visible\s*;/.test(innerBody), false, '.tabbar__inner 又改回 overflow: visible 了');
+    });
+
+    await checkAsync('视觉体系回归：单个 Tab 不会撑宽轨道（.tab 有 min-width: 0，没退回 auto）', async () => {
+      const tabBody = cssBlock('.tab');
+      assert.ok(tabBody, 'styles.css 里没有 .tab 规则');
+      assert.ok(/min-width:\s*0(px)?\s*;/.test(tabBody), '.tab 没有 min-width: 0：grid 项的 auto 最小宽度会把胶囊顶出去');
+      assert.equal(/min-width:\s*auto\s*;/.test(tabBody), false, '.tab 的 min-width 又退回 auto 了');
+    });
+
+    await checkAsync('视觉体系回归：Tab 标签单行省略（.tab span 有 max-width: 100% / overflow: hidden / ellipsis / nowrap）', async () => {
+      const spanBody = cssBlock('.tab span');
+      assert.ok(spanBody, 'styles.css 里没有 .tab span 规则');
+      assert.ok(/max-width:\s*100%\s*;/.test(spanBody), '.tab span 没有 max-width: 100%：长标签会横向溢出');
+      assert.ok(/overflow:\s*hidden\s*;/.test(spanBody), '.tab span 没有 overflow: hidden');
+      assert.ok(/text-overflow:\s*ellipsis\s*;/.test(spanBody), '.tab span 没有 text-overflow: ellipsis');
+      assert.ok(/white-space:\s*nowrap\s*;/.test(spanBody), '.tab span 没有 white-space: nowrap');
+    });
+
+    await checkAsync('视觉体系回归：底部栏横向留白 ≤ 20px 且跟 safe-area 走（不挤占 5 个入口的宽度）', async () => {
+      const barBody = cssBlock('.tabbar');
+      assert.ok(barBody, 'styles.css 里没有 .tabbar 规则');
+      const pad = /padding:\s*([^;]+);/.exec(barBody);
+      assert.ok(pad, '.tabbar 没有 padding（横向留白无从判定）');
+      assert.ok(/env\(safe-area-inset-left\)/.test(pad[1]) && /env\(safe-area-inset-right\)/.test(pad[1]), '.tabbar 的左右留白没有跟 safe-area 走');
+      for (const n of pxNumbers(pad[1])) {
+        assert.ok(n <= 20, '.tabbar 留白里出现 ' + n + 'px，超过 20px 上限：会挤掉 5 个入口的可用宽度');
+      }
+    });
+
+    await checkAsync('视觉体系回归：胶囊宽度上限 ≤ 560px 且列宽用 minmax(0, 1fr)（5 项等分不撑宽）', async () => {
+      const innerBody = cssBlock('.tabbar__inner');
+      assert.ok(innerBody, 'styles.css 里没有 .tabbar__inner 规则');
+      const maxW = /max-width:\s*(\d+(?:\.\d+)?)px/.exec(innerBody);
+      assert.ok(maxW, '.tabbar__inner 没有 px 宽度上限');
+      assert.ok(parseFloat(maxW[1]) <= 560, '.tabbar__inner 的 max-width 是 ' + maxW[1] + 'px，超过 560px 的小屏上限');
+      assert.ok(/grid-auto-columns:\s*minmax\(\s*0(px)?\s*,\s*1fr\s*\)/.test(innerBody), '.tabbar__inner 的列宽不再是 minmax(0, 1fr)：内容会反向撑宽胶囊');
     });
 
     await checkAsync('视觉体系回归：app.js 的 Tab 契约没被动过（找 .tab、切 tab--active）', async () => {
