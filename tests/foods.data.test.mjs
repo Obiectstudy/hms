@@ -5,6 +5,7 @@
 const foodMod = await import('../js/foods.js');
 const { FOODS, searchFoods, findFood, calibrateItems } = foodMod;
 const foodUnits = typeof foodMod.foodUnits === 'function' ? foodMod.foodUnits : null;
+const normalizeName = typeof foodMod.normalizeName === 'function' ? foodMod.normalizeName : (v) => String(v ?? '').trim().toLowerCase();
 
 const TOL_RATIO = 0.30;
 const TOL_ABS = 30;
@@ -16,6 +17,18 @@ async function run() {
     if (ok) { passed++; return; }
     failures.push({ name, error: detail || '断言失败' });
   };
+
+  // v1.9 新疆常见饮食新增 45 条的 id 清单（按类分组）：改数据必须同步改这里，防止「悄悄删条目」也能过测试。
+  const V19_NOODLE = ['nang', 'you-nang', 'bo-pi-bao-zi', 'kao-bao-zi', 'guo-you-rou-ban-mian', 'ding-ding-chao-mian',
+    'jiu-pian-zi', 'qu-qu-er', 'xinjiang-chao-mi-fen', 'huang-mian', 'you-ta-zi', 'nang-bao-rou', 'na-ren'];
+  const V19_PILAF = ['shou-zhua-fan', 'su-zhua-fan', 'sui-rou-zhua-fan'];
+  const V19_MEAT = ['jiao-ma-ji', 'nang-keng-rou', 'jia-zi-rou', 'gang-zi-rou', 'shou-zhua-yang-rou', 'hu-la-yang-ti',
+    'mian-fei-zi', 'mi-chang-zi', 'ma-chang-zi', 'xinjiang-wan-zi-tang', 'fen-tang', 'yang-za-tang', 'yang-pai',
+    'hong-liu-kao-rou', 'kao-e-dan'];
+  const V19_DAIRY = ['xinjiang-suan-nai', 'suan-nai-ge-da', 'nai-pi-zi', 'ma-nai-zi', 'xian-nai-cha', 'nai-ge-da'];
+  const V19_FRUIT = ['kuerle-xiang-li', 'akesu-ping-guo', 'ruoqiang-hong-zao', 'xing-gan', 'wu-hua-guo-gan'];
+  const V19_SWEET = ['ma-ren-tang', 'ba-ha-li', 'san-zi'];
+  const XJ_IDS = [...V19_NOODLE, ...V19_PILAF, ...V19_MEAT, ...V19_DAIRY, ...V19_FRUIT, ...V19_SWEET];
 
   check('FOODS 已导出为数组', Array.isArray(FOODS), `实际类型 ${typeof FOODS}`);
   if (!Array.isArray(FOODS)) return { passed, failed: failures.length, failures };
@@ -316,8 +329,8 @@ async function run() {
   check('v1.8 新增清单 ≥ 100 条', V18_IDS.length >= 100, `清单只有 ${V18_IDS.length} 条`);
   check('v1.8 新增条目全部在库', v18.length === V18_IDS.length,
     `缺失 id: ${V18_IDS.filter((id) => !FOODS.some((f) => f.id === id)).join(',')}`);
-  check('v1.8 库内总数 = 基线 + 新增（只增不减）', FOODS.length === V18_BASELINE + V18_IDS.length,
-    `库 ${FOODS.length}，应为 ${V18_BASELINE} + ${V18_IDS.length} = ${V18_BASELINE + V18_IDS.length}`);
+  check('v1.8 库内总数 = 基线 + 新增（只增不减）', FOODS.length === V18_BASELINE + V18_IDS.length + XJ_IDS.length,
+    `库 ${FOODS.length}，应为 ${V18_BASELINE} + ${V18_IDS.length} + ${XJ_IDS.length}（v1.9 新疆）= ${V18_BASELINE + V18_IDS.length + XJ_IDS.length}`);
   check('v1.8 库内总数 ≥ 788（688 基线 + 100 新增）', FOODS.length >= V18_BASELINE + 100, `实际 ${FOODS.length}`);
   check('v1.8 新增 id 均为英文小写短横线',
     v18.every((f) => /^[a-z0-9]+(-[a-z0-9]+)*$/.test(f.id)),
@@ -413,6 +426,179 @@ async function run() {
   check('v1.8 新增条目至少 2 个别名（俗称 + 英文）', v18BadAlias.length === 0, v18BadAlias.map((f) => f.name).slice(0, 6).join(','));
   const v18NoRecipe = FOODS.filter((f) => V18_MEAL.includes(f.id)).filter((f) => typeof f.recipe !== 'string' || !f.recipe.trim());
   check('v1.8 健身餐都写明配方（recipe 非空）', v18NoRecipe.length === 0, v18NoRecipe.map((f) => f.name).join(','));
+
+  // ---------- v1.9：新疆常见饮食（用户在当地日常吃的：馕 / 抓饭 / 面食 / 烤肉 / 奶制品 / 干果 / 甜点） ----------
+  const V19_BASELINE = 793; // v1.8 收工时的库容量（688 + 105）
+  const xj = FOODS.filter((f) => XJ_IDS.includes(f.id));
+  const xjMissing = XJ_IDS.filter((id) => !FOODS.some((f) => f.id === id));
+
+  check('v1.9 新增清单 45 条且全部在库', XJ_IDS.length === 45 && xj.length === XJ_IDS.length && xjMissing.length === 0,
+    `清单 ${XJ_IDS.length} / 在库 ${xj.length} / 缺失 ${xjMissing.join(',')}`);
+  check('v1.9 库内总数 = 793 + 新增（838）', FOODS.length === V19_BASELINE + XJ_IDS.length,
+    `库 ${FOODS.length}，应为 ${V19_BASELINE} + ${XJ_IDS.length} = ${V19_BASELINE + XJ_IDS.length}`);
+
+  // 追加区（第 793 条之后）必须恰好是这 45 条，且每个 id 全库唯一 —— 改 id / 撞老条目在这里必红
+  const tailIds = FOODS.slice(V19_BASELINE).map((f) => f.id);
+  const tailBad = tailIds.filter((id) => !XJ_IDS.includes(id) || FOODS.filter((f) => f.id === id).length !== 1);
+  check('v1.9 追加区恰好是这 45 条且 id 全库唯一',
+    tailIds.length === XJ_IDS.length && tailBad.length === 0 && XJ_IDS.every((id) => tailIds.includes(id)),
+    `追加区 ${tailIds.length} 条 / 异常: ${tailBad.slice(0, 5).join(',')}`);
+
+  const xjIdDup = XJ_IDS.filter((v, i, a) => a.indexOf(v) !== i);
+  const xjNameDup = xj.map((f) => f.name).filter((v, i, a) => a.indexOf(v) !== i);
+  const oldNameSet = new Set(FOODS.filter((f) => !XJ_IDS.includes(f.id)).map((f) => f.name));
+  const xjNameClash = xj.filter((f) => oldNameSet.has(f.name)).map((f) => f.name);
+  check('v1.9 新增 id/name 唯一且不与老库重名（不许重复收录既有菜）',
+    xjIdDup.length === 0 && xjNameDup.length === 0 && xjNameClash.length === 0,
+    `id 重复 ${xjIdDup.slice(0, 4).join(',')} / name 重复 ${xjNameDup.slice(0, 4).join(',')} / 撞老库 ${xjNameClash.slice(0, 4).join(',')}`);
+  check('v1.9 新增 id 均为小写英文短横线', xj.every((f) => /^[a-z0-9]+(-[a-z0-9]+)*$/.test(f.id)),
+    xj.filter((f) => !/^[a-z0-9]+(-[a-z0-9]+)*$/.test(f.id)).map((f) => f.id).join(','));
+
+  const xjNonFinite = [];
+  const xjOffKcal = [];
+  for (const f of xj) {
+    const p = f.per100g || {};
+    const nums = [p.kcal, p.carb, p.protein, p.fat, p.fiber, p.sodium];
+    if (!nums.every((n) => typeof n === 'number' && Number.isFinite(n) && n >= 0)) {
+      xjNonFinite.push(`${f.name}(${JSON.stringify(p)})`);
+      continue;
+    }
+    const calc = p.carb * 4 + p.protein * 4 + p.fat * 9;
+    const tol = Math.max(20, p.kcal * 0.15);
+    if (Math.abs(calc - p.kcal) > tol) xjOffKcal.push(`${f.name}(标${p.kcal}/算${Math.round(calc)})`);
+    if (p.carb + p.protein + p.fat > 100.5) xjOffKcal.push(`${f.name}(宏量 ${(p.carb + p.protein + p.fat).toFixed(1)}g)`);
+  }
+  check('v1.9 per100g 五个字段（kcal/碳水/蛋白/脂肪/纤维/钠）均为有限非负数', xjNonFinite.length === 0, xjNonFinite.slice(0, 4).join(', '));
+  check('v1.9 kcal 与 4/4/9 推算偏差 ≤ max(20kcal, 15%)', xjOffKcal.length === 0, xjOffKcal.slice(0, 4).join(', '));
+
+  const xjBadUnits = [];
+  for (const f of xj) {
+    const units = foodUnits ? foodUnits(f) : [];
+    if (units.length === 0) { xjBadUnits.push(`${f.name}(无单位)`); continue; }
+    if (units.length > 3) xjBadUnits.push(`${f.name}(${units.length} 个单位)`);
+    if (!units.every((u) => u.grams > 0 && u.grams >= 5 && u.grams <= 1000)) xjBadUnits.push(`${f.name}(克数越界)`);
+  }
+  check('v1.9 每条都有 1–3 个 units 且 5g ≤ grams ≤ 1000g', xjBadUnits.length === 0, xjBadUnits.slice(0, 4).join(', '));
+
+  // 份量必须贴合真实吃法：不许出现「1 个馕 = 50g」这种反常识克数
+  const unitGramsOf = (name, unitName) => {
+    const f = findFood(name);
+    if (!f) return null;
+    const units = foodUnits ? foodUnits(f) : [];
+    const hit = units.find((u) => u.name === unitName) || units[0];
+    return hit ? hit.grams : null;
+  };
+  const PORTION_RANGE = [
+    ['馕', '1 个', 150, 220],
+    ['烤包子', '1 个', 60, 110],
+    ['抓饭', '1 盘', 280, 450],
+    ['大盘鸡', '1 盘', 300, 800],
+    ['烤羊肉串', '1 串', 25, 80],
+  ];
+  const portionBad = [];
+  for (const [name, unitName, lo, hi] of PORTION_RANGE) {
+    const g = unitGramsOf(name, unitName);
+    if (!(typeof g === 'number' && g >= lo && g <= hi)) portionBad.push(`${name} ${unitName} = ${g}g（应在 ${lo}–${hi}g）`);
+  }
+  check('v1.9 关键份量克数落在真实区间（馕/烤包子/抓饭/大盘鸡/烤羊肉串）', portionBad.length === 0, portionBad.join(', '));
+
+  // 别名归一化后不许和别的条目撞（撞了就会 findFood 查错菜）
+  const oldKeys = new Set();
+  for (const f of FOODS) {
+    if (XJ_IDS.includes(f.id)) continue;
+    for (const v of [f.name, ...(f.aliases || [])]) {
+      const k = normalizeName(v);
+      if (k) oldKeys.add(k);
+    }
+  }
+  const aliasBad = [];
+  const keyOwner = new Map();
+  for (const f of xj) {
+    const own = normalizeName(f.name);
+    const list = [f.name, ...(f.aliases || [])];
+    for (let i = 0; i < list.length; i++) {
+      const k = normalizeName(list[i]);
+      if (!k) { aliasBad.push(`${f.name}(空别名)`); continue; }
+      if (oldKeys.has(k)) aliasBad.push(`${f.name} 的「${list[i]}」撞老库`);
+      if (keyOwner.has(k) && keyOwner.get(k) !== f.id) aliasBad.push(`「${list[i]}」同时属于 ${keyOwner.get(k)} 与 ${f.id}`);
+      if (i > 0 && k === own) aliasBad.push(`${f.name}(别名与自身同名)`);
+      keyOwner.set(k, f.id);
+    }
+  }
+  check('v1.9 新条目名/别名归一化后不与任何其他条目冲突', aliasBad.length === 0, aliasBad.slice(0, 6).join(', '));
+
+  const xjSelfBad = [];
+  for (const f of xj) {
+    const self = findFood(f.name);
+    if (!self || self.id !== f.id) xjSelfBad.push(`${f.name}→${self ? self.name : 'null'}`);
+    for (const a of f.aliases || []) {
+      const hit = findFood(a);
+      if (!hit || hit.id !== f.id) xjSelfBad.push(`${a}→${hit ? hit.name : 'null'}`);
+    }
+  }
+  check('v1.9 新条目的 name/aliases 都能 findFood 命中自身', xjSelfBad.length === 0, xjSelfBad.slice(0, 6).join(', '));
+
+  // 用户点名的检索路径
+  const ltz = findFood('拉条子');
+  const banm = findFood('拌面');
+  check('findFood("拉条子") 与 "拌面" 命中同一条（既有 banmian）',
+    !!ltz && !!banm && ltz.id === banm.id && banm.id === 'banmian', `拉条子→${ltz?.name} / 拌面→${banm?.name}`);
+  const zhuafan = findFood('抓饭');
+  check('findFood("抓饭") 命中手抓饭', zhuafan?.id === 'shou-zhua-fan', `实际 ${zhuafan?.name}`);
+  check('findFood("手抓饭") 与 "抓饭" 指向同一条', findFood('手抓饭')?.id === zhuafan?.id, `实际 ${findFood('手抓饭')?.name}`);
+  const qiegao = findFood('切糕');
+  check('findFood("切糕") 命中玛仁糖', qiegao?.id === 'ma-ren-tang', `实际 ${qiegao?.name}`);
+  check('findFood("玛仁糖") 与 "切糕" 指向同一条', findFood('玛仁糖')?.id === qiegao?.id, `实际 ${findFood('玛仁糖')?.name}`);
+  const xjSpot = ['馕', '烤包子', '过油肉拌面', '椒麻鸡', '胡辣羊蹄', '那仁', '奶皮子', '马奶酒', '杏干', '无花果干', '巴哈利', '馓子'];
+  const xjSpotBad = xjSpot.filter((n) => !XJ_IDS.includes(findFood(n)?.id));
+  check('v1.9 方言/本地叫法逐条都能命中本轮新增', xjSpotBad.length === 0, `未命中: ${xjSpotBad.join(',')}`);
+
+  const xjHits = searchFoods('新疆', 20).map((f) => f.id).filter((id) => XJ_IDS.includes(id));
+  check('v1.9 searchFoods("新疆") 命中 ≥ 3 条本轮新增', xjHits.length >= 3, `命中 ${xjHits.length} 条: ${xjHits.join(',')}`);
+  const xjNameHits = ['馕', '抓饭', '大盘鸡', '玛仁糖'].filter((n) => searchFoods(n, 5).length > 0);
+  check('v1.9 searchFoods 按名称能搜到新条目', xjNameHits.length === 4, `搜不到: ${['馕', '抓饭', '大盘鸡', '玛仁糖'].filter((n) => !xjNameHits.includes(n)).join(',')}`);
+
+  const nullProbes = ['不存在的食物', '烤骆驼', 'xyzzy', '馕馕馕馕', 'qwerty'];
+  const nullBad = nullProbes.filter((n) => findFood(n) !== null).map((n) => `${n}→${findFood(n)?.name}`);
+  check('v1.9 查不到的字符串仍返回 null（不许模糊错配）', nullBad.length === 0, nullBad.join(', '));
+
+  // 分类覆盖 + kind 取值：有配方成菜 = dish，单一食材 = ingredient
+  check('v1.9 分类覆盖：面食/汤饭 ≥ 12', V19_NOODLE.filter((id) => FOODS.some((f) => f.id === id)).length >= 12, `${V19_NOODLE.length}`);
+  check('v1.9 分类覆盖：抓饭 = 3', V19_PILAF.filter((id) => FOODS.some((f) => f.id === id)).length === 3, `${V19_PILAF.length}`);
+  check('v1.9 分类覆盖：肉菜 ≥ 12', V19_MEAT.filter((id) => FOODS.some((f) => f.id === id)).length >= 12, `${V19_MEAT.length}`);
+  check('v1.9 分类覆盖：奶制品 ≥ 5', V19_DAIRY.filter((id) => FOODS.some((f) => f.id === id)).length >= 5, `${V19_DAIRY.length}`);
+  check('v1.9 分类覆盖：水果/干果 ≥ 5', V19_FRUIT.filter((id) => FOODS.some((f) => f.id === id)).length >= 5, `${V19_FRUIT.length}`);
+  check('v1.9 分类覆盖：甜点 ≥ 2', V19_SWEET.filter((id) => FOODS.some((f) => f.id === id)).length >= 2, `${V19_SWEET.length}`);
+
+  const kindBad = [];
+  for (const id of [...V19_NOODLE, ...V19_PILAF, ...V19_MEAT, ...V19_SWEET]) {
+    const f = FOODS.find((x) => x.id === id);
+    if (f && f.kind !== 'dish') kindBad.push(`${f.name}(kind=${f.kind}，应为 dish)`);
+  }
+  for (const id of [...V19_DAIRY, ...V19_FRUIT]) {
+    const f = FOODS.find((x) => x.id === id);
+    if (f && f.kind !== 'ingredient') kindBad.push(`${f.name}(kind=${f.kind}，应为 ingredient)`);
+  }
+  check('v1.9 kind 取值正确：成菜 dish / 单一食材 ingredient', kindBad.length === 0, kindBad.slice(0, 6).join(', '));
+
+  // 本地菜重油重盐：钠和脂肪不许低估（这是这批数据最容易出错的地方）
+  const V19_SALTY = ['jiao-ma-ji', 'nang-bao-rou', 'kao-bao-zi', 'bo-pi-bao-zi', 'hu-la-yang-ti', 'mian-fei-zi',
+    'mi-chang-zi', 'ma-chang-zi', 'xinjiang-chao-mi-fen', 'guo-you-rou-ban-mian', 'shou-zhua-fan', 'nang-keng-rou',
+    'jia-zi-rou', 'yang-pai', 'hong-liu-kao-rou'];
+  const saltyBad = V19_SALTY
+    .map((id) => FOODS.find((f) => f.id === id))
+    .filter(Boolean)
+    .filter((f) => !(f.per100g.sodium >= 400 && f.per100g.fat >= 4))
+    .map((f) => `${f.name}(钠 ${f.per100g.sodium}/脂肪 ${f.per100g.fat})`);
+  check('v1.9 重油重盐菜：钠 ≥ 400mg 且脂肪 ≥ 4g/100g（不许低估）', saltyBad.length === 0, saltyBad.slice(0, 6).join(', '));
+  const dapan = FOODS.find((f) => f.id === 'dapan-ji');
+  check('v1.9 既有「大盘鸡」也按重口菜口径（钠 ≥ 500、脂肪 ≥ 8）',
+    !!dapan && dapan.per100g.sodium >= 500 && dapan.per100g.fat >= 8,
+    dapan ? `钠 ${dapan.per100g.sodium}/脂肪 ${dapan.per100g.fat}` : '不在库');
+  const xjFruitThin = xj.filter((f) => V19_FRUIT.includes(f.id)).filter((f) => !(f.per100g.fiber >= 1.5));
+  check('v1.9 干果/水果纤维 ≥ 1.5g（不是纯白糖块）', xjFruitThin.length === 0, xjFruitThin.map((f) => `${f.name}(${f.per100g.fiber})`).join(', '));
+  const xjDairyThin = xj.filter((f) => V19_DAIRY.includes(f.id)).filter((f) => !(f.per100g.protein >= 1.5));
+  check('v1.9 奶制品蛋白 ≥ 1.5g/100g（不是奶味饮料）', xjDairyThin.length === 0, xjDairyThin.map((f) => `${f.name}(${f.per100g.protein})`).join(', '));
 
   return {
     passed,
