@@ -591,8 +591,8 @@ export const EXERCISES = [
   },
   {
     id: 'shrug',
-    name: '耸肩，斜方肌抢走了目标肌群的活',
-    aliases: ['杠铃耸肩', '斜方肌耸肩'],
+    name: '杠铃耸肩',
+    aliases: ['耸肩', '斜方肌耸肩'],
     group: '肩',
     secondary: ['斜方肌'],
     equipment: '杠铃',

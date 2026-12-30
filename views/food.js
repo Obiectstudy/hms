@@ -1,67 +1,66 @@
-// 饮食页（SPEC §7「饮食」+ §9 错误处理）：拍照识别 / 手动添加 / 当日餐次维护。
-import {
-  el, clear, toast, openSheet, confirmDialog, emptyState, fmtKcal, fmt1, fmtDateCN, fmtTime, bar,
-  armPageMotion, staggerEnter, countUp,
-} from '../js/ui.js';
-import { localDateStr, parseDateStr, round1, slotFromMinutes, sumItems, scaleFood as scalePer100g } from '../js/nutrition.js';
-// mealTargetsOf 走命名空间导入：命名导入缺导出会在模块链接期直接抛 SyntaxError（整页连同套件一起崩），
-// 而这条接口由并行的实现方交付 —— 中间态按「没有餐次目标」降级（整行不渲染）。
+import { el, clear, toast, openSheet, confirmDialog, emptyState, fmtKcal, fmt1, fmtDateCN, bar, armPageMotion, staggerEnter, countUp } from '../js/ui.js';
 import * as nutritionApi from '../js/nutrition.js';
-import {
-  getSettings, getGoals, daySummary, logMeal, updateMeal, deleteMeal, savePhoto,
-  getMealTemplates, saveMealTemplate, saveDayTemplate, deleteMealTemplate, recentFoodItems,
-  getFoodCorrections, saveFoodCorrections, rememberFoodCorrection,
-  getVisionPrefs, saveVisionPrefs,
-} from '../js/store.js';
-// 同一条防御：每日目标接口未落地时，饮食页照常渲染、只是没有每餐目标行。
+import { localDateStr, parseDateStr, sumItems } from '../js/nutrition.js';
 import * as storeApi from '../js/store.js';
-import { fileToDataUrl, analyzeFoodPhoto, applyFoodCorrections, MODEL_CANDIDATES } from '../js/vision.js';
-import * as foodsLib from '../js/foods.js';
+import { getSettings, getGoals, daySummary, logMeal, getMealTemplates, saveMealTemplate, saveDayTemplate, deleteMealTemplate, recentFoodItems, getFoodCorrections, saveFoodCorrections, getVisionPrefs, saveVisionPrefs, currentAccount } from '../js/store.js';
+import { calorieComparison } from '../js/pure.js';
+import { parseChineseMealText, parseNutritionLabel } from '../js/food-parse.js';
+import { fileToDataUrl, analyzeFoodPhoto, MODEL_CANDIDATES } from '../js/vision.js';
+import { getDbName } from '../js/db.js';
+import { SLOTS, slotLabel, askTemplateName, defaultSlot, slotOffsetOf, itemLabel } from './food-common.js';
+import { rescaleItem, PHOTO_REF_HINT, fiberMetaSuffix, fiberTotals, fiberSummaryText, fiberSubtotalSuffix } from './food-portion.js';
+import { openPickFoodSheet } from './food-picker.js';
+import { openDraftSheet } from './food-draft.js';
+import { confirmRemoveItem, confirmRemoveMeal, renderMealCard } from './food-meals.js';
 
-const { searchFoods } = foodsLib;
-
-const SLOTS = [
-  { value: 'breakfast', label: '早餐' },
-  { value: 'lunch', label: '午餐' },
-  { value: 'dinner', label: '晚餐' },
-  { value: 'snack', label: '加餐' },
-];
+// 保持原有页面模块的公开接口。
+export { mealTargetText, mealRecordedText, defaultSlot } from './food-common.js';
+export { PORTION_REF_TEXT, PHOTO_REF_HINT, unitsOf, unitHintFor, itemUnitHint, renderPortionDetail, isDish, defaultDishGrams, pickDefaultGrams, orderFoodsForPick, mergeToDish, mergeConfirmMessage, replaceMealItem, hasFiber, fiberMetaSuffix, fiberPreviewSuffix, fiberTotals, fiberSummaryText, fiberSubtotalSuffix } from './food-portion.js';
+export { recentToFood, renderPickRow, recentNamesForBoost } from './food-picker.js';
+export { openDraftSheet } from './food-draft.js';
 
 const go = (hash) => window.HMS.navigate(hash);
+
+// 跳转识别设置时暂存未保存草稿（按账号+日期隔离），返回饮食页后自动恢复。
+const DRAFT_STASH_KEY = 'hms.food.pendingDraft';
+let memoryDraftStash = null;
+
+function validDateStr(v) {
+  return typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v);
+}
+
+export function visionSettingsHash(date) {
+  const qs = validDateStr(date) ? `&date=${encodeURIComponent(date)}` : '';
+  return `#/settings?section=vision&returnTo=food${qs}`;
+}
+
+export function stashFoodDraft({ accountId, date, slot, items, source = 'manual' }) {
+  if (!Array.isArray(items) || !items.length || !validDateStr(date)) return;
+  const payload = { accountId: accountId || 'default', date, slot: slot || 'snack', source, items: items.map((i) => ({ ...i })), savedAt: Date.now() };
+  memoryDraftStash = payload;
+  try { globalThis.sessionStorage?.setItem(DRAFT_STASH_KEY, JSON.stringify(payload)); } catch { /* 内存兜底 */ }
+}
+
+export function takeFoodDraft({ accountId, date }) {
+  let raw = memoryDraftStash;
+  if (!raw) {
+    try {
+      const txt = globalThis.sessionStorage?.getItem(DRAFT_STASH_KEY);
+      if (txt) raw = JSON.parse(txt);
+    } catch { raw = null; }
+  }
+  if (!raw || typeof raw !== 'object') return null;
+  if ((raw.accountId || 'default') !== (accountId || 'default')) return null;
+  if (date && raw.date !== date) return null;
+  memoryDraftStash = null;
+  try { globalThis.sessionStorage?.removeItem(DRAFT_STASH_KEY); } catch { /* 忽略 */ }
+  return Array.isArray(raw.items) && raw.items.length ? raw : null;
+}
 
 // 常吃套餐的 chip 上限：横条只放一屏，超出的靠删除旧套餐腾位置。
 export const MAX_TEMPLATE_CHIPS = 6;
 // 整日套餐至少要覆盖 2 餐：早餐 + 午餐才叫「这一天」。
 const MIN_DAY_TEMPLATE_MEALS = 2;
-// 「最近吃过」只放一屏 8 条，再多就和搜索框抢注意力了。
-const RECENT_LIMIT = 8;
-
-function slotLabel(slot) {
-  const hit = SLOTS.find((s) => s.value === slot);
-  return hit ? hit.label : '餐次';
-}
-
-/**
- * 默认餐次：按用户设置的「作息偏移」整体后移判定。
- * 偏移为正 = 作息整体后移（新疆约 +2 小时）：10:30 的早饭不会被记成午餐。
- * minutesOfDay 只用于测试注入；不传则取当前时刻。
- */
-export function defaultSlot(offsetMinutes = 0, minutesOfDay) {
-  const now = new Date();
-  const m = Number.isFinite(Number(minutesOfDay)) ? Number(minutesOfDay) : now.getHours() * 60 + now.getMinutes();
-  return slotFromMinutes(m, Number.isFinite(Number(offsetMinutes)) ? Number(offsetMinutes) : 0);
-}
-
-/** 读作息偏移；设置读不到或字段缺失一律回落 0——不允许因为读设置失败而让"记饮食"中断。 */
-async function slotOffsetOf() {
-  try {
-    const s = await getSettings();
-    const v = s ? Number(s.slotOffsetMinutes) : 0;
-    return Number.isFinite(v) ? v : 0;
-  } catch (err) {
-    return 0;
-  }
-}
 
 function shiftDate(dateStr, delta) {
   const d = parseDateStr(dateStr);
@@ -69,381 +68,7 @@ function shiftDate(dateStr, delta) {
   return localDateStr(d);
 }
 
-// 已有条目改克数时按原比例缩放：库值已在识别/添加时算好，这里不重新查库。
-function rescaleItem(item, grams) {
-  const next = Math.max(1, Math.min(2000, Math.round(Number(grams) || 0)));
-  const ratio = Number(item.grams) > 0 ? next / Number(item.grams) : 0;
-  const out = { ...item, grams: next };
-  for (const key of ['kcal', 'carb', 'protein', 'fat', 'fiber', 'sodium']) {
-    if (item[key] == null) continue;
-    const scaled = Number(item[key]) * ratio;
-    out[key] = key === 'kcal' ? Math.round(scaled) : round1(scaled);
-  }
-  return out;
-}
-
-function clampGrams(value) {
-  return Math.max(1, Math.min(2000, Math.round(Number(value) || 0)));
-}
-
-/* ---------- 份量单位（数据层 foodUnits + 旧 unit 字段） ---------- */
-
-// 目测参考：没有厨房秤时的兜底口径，单位层与保存条目层共用同一句文案。
-export const PORTION_REF_TEXT = '1 拳 ≈ 150g · 1 掌心 ≈ 100g · 1 汤匙 ≈ 15g';
-// 拍照前的可选提示（B）：画面里放个参照物，模型才有把「一碗」折算成克数的锚。
-export const PHOTO_REF_HINT = '放一个参照物（手掌 / 饭碗 / 硬币）能提高估重准确度';
-// 克数离常用份量超过这个比例就不给「≈1 碗」参照，避免误导。
-const UNIT_HINT_TOLERANCE = 0.15;
-
-/** 单位归一化：缺 name 或克数非正的脏数据直接丢掉，界面不因数据层扩展而报错。 */
-function normalizeUnits(list) {
-  const out = [];
-  const seen = new Set();
-  for (const unit of Array.isArray(list) ? list : []) {
-    if (!unit) continue;
-    const grams = Math.round(Number(unit.grams));
-    const name = String(unit.name == null ? '' : unit.name).trim();
-    if (!name || !Number.isFinite(grams) || grams <= 0) continue;
-    const key = `${name}|${grams}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push({ name, grams: clampGrams(grams) });
-  }
-  return out;
-}
-
-/**
- * 份量单位清单。优先数据层 foodUnits(food)；并行扩展尚未落地（或它抛错）时
- * 按同一签名退化到旧字段 unit，保证视图层不因数据侧中间状态整页白屏。
- */
-export function unitsOf(food) {
-  if (!food) return [];
-  if (typeof foodsLib.foodUnits === 'function') {
-    try {
-      return normalizeUnits(foodsLib.foodUnits(food));
-    } catch {
-      /* 数据层脏数据不该炸界面，继续走旧字段 */
-    }
-  }
-  return normalizeUnits(Array.isArray(food.units) ? food.units : [food.unit]);
-}
-
-function foodById(id) {
-  if (!id || !Array.isArray(foodsLib.FOODS)) return null;
-  return foodsLib.FOODS.find((food) => food && food.id === id) || null;
-}
-
-/** 克数接近某个常用份量（±15%）时才返回「≈1 碗」；否则返回空串。 */
-export function unitHintFor(grams, units) {
-  const value = Number(grams);
-  if (!Number.isFinite(value) || value <= 0) return '';
-  let best = null;
-  let bestDiff = Infinity;
-  for (const unit of Array.isArray(units) ? units : []) {
-    const unitGrams = Number(unit && unit.grams);
-    if (!Number.isFinite(unitGrams) || unitGrams <= 0) continue;
-    const diff = Math.abs(value - unitGrams) / unitGrams;
-    if (diff <= UNIT_HINT_TOLERANCE && diff < bestDiff) {
-      best = unit;
-      bestDiff = diff;
-    }
-  }
-  return best ? `≈${best.name}` : '';
-}
-
-/** 已保存条目：能按 foodId 对上库内食物且克数接近某个单位时给参照，取不到就不显示。 */
-export function itemUnitHint(item) {
-  const food = foodById(item && item.foodId);
-  if (!food) return '';
-  return unitHintFor(item.grams, unitsOf(food));
-}
-
-/** 搜索行主单位文案：`1 碗 ≈ 200g`；无单位返回空串。 */
-function mainUnitText(food) {
-  const unit = unitsOf(food)[0];
-  return unit ? `${unit.name} ≈ ${unit.grams}g` : '';
-}
-
-/**
- * 份量 chip 排：点一下把克数填成该单位并刷新预览，选中态用品牌色。
- * 没有单位时返回 null（调用方不渲染 chip 区，退化为纯克数输入）。
- */
-function renderUnitChips({ units, lastGrams, grams, onChange } = {}) {
-  const list = normalizeUnits(units);
-  const last = Number(lastGrams) > 0 ? clampGrams(lastGrams) : 0;
-  if (!list.length) return null;
-
-  const buttons = [];
-  const activate = (key) => {
-    for (const btn of buttons) {
-      const on = btn.dataset.key === key;
-      btn.classList.toggle('is-active', on);
-      btn.setAttribute('aria-pressed', on ? 'true' : 'false');
-    }
-  };
-  const choose = (key, value) => {
-    if (grams) grams.value = String(value);
-    activate(key);
-    if (typeof onChange === 'function') onChange();
-  };
-  const row = el('div', { className: 'portion-units chips' });
-
-  list.forEach((unit, index) => {
-    const btn = el('button', {
-      className: 'portion-chip portion-chip--unit',
-      type: 'button',
-      dataset: { key: `unit-${index}`, grams: unit.grams },
-      attr: { 'aria-label': `${unit.name}，${unit.grams} 克`, 'aria-pressed': 'false' },
-      onClick: () => choose(`unit-${index}`, unit.grams),
-    },
-      el('span', { className: 'portion-chip__name', text: unit.name }),
-      el('span', { className: 'portion-chip__g', text: `${unit.grams}g` }),
-    );
-    buttons.push(btn);
-    row.appendChild(btn);
-  });
-
-  const quick = el('button', {
-    className: 'portion-chip portion-chip--quick',
-    type: 'button',
-    dataset: { key: 'quick-100', grams: 100 },
-    attr: { 'aria-label': '100 克', 'aria-pressed': 'false' },
-    onClick: () => choose('quick-100', 100),
-  }, el('span', { text: '100g' }));
-  buttons.push(quick);
-  row.appendChild(quick);
-
-  if (last) {
-    const lastBtn = el('button', {
-      className: 'portion-chip portion-chip--last',
-      type: 'button',
-      dataset: { key: 'last', grams: last },
-      attr: { 'aria-label': `上次 ${last} 克`, 'aria-pressed': 'false' },
-      onClick: () => choose('last', last),
-    }, el('span', { text: `上次 ${last}g` }));
-    buttons.push(lastBtn);
-    row.appendChild(lastBtn);
-  }
-
-  // 初始/实时选中态：克数与某颗 chip 完全一致才高亮，不替用户猜单位。
-  const sync = () => {
-    const value = Number(grams && grams.value);
-    const hit = buttons.find((btn) => Number(btn.dataset.grams) === value);
-    activate(hit ? hit.dataset.key : null);
-  };
-  sync();
-  return { node: row, sync };
-}
-
-/**
- * 份量详情面板：食物名 + 单位 chip + 克数输入 + 实时营养预览 + 目测参考。
- * onSubmit(item) 由调用方接到「加入清单 / 就用这道菜」的收尾（关闭弹层等）。
- */
-export function renderPortionDetail(food, options = {}) {
-  const baseItem = options.baseItem || null;
-  const defaultGrams = Number(options.grams) > 0 ? clampGrams(options.grams) : pickDefaultGrams(food);
-  const grams = el('input', {
-    className: 'input', type: 'number', inputmode: 'decimal', min: '1', max: '2000', step: '1',
-    value: String(defaultGrams), attr: { 'aria-label': `${food.name} 克数` },
-  });
-  const preview = el('div', { className: 'muted portion-preview' });
-  const itemAt = (value) => (baseItem ? rescaleItem(baseItem, value) : scaleFood(food, value));
-  const updatePreview = () => {
-    const item = itemAt(grams.value);
-    // 纤维只在条目真有数据时追加：缺数据不显示，也不写「膳食纤维 0g」。
-    preview.textContent = `${fmtKcal(item.kcal)} kcal · 碳水 ${fmt1(item.carb)}g · 蛋白质 ${fmt1(item.protein)}g · 脂肪 ${fmt1(item.fat)}g${fiberPreviewSuffix(item)}`;
-  };
-  const chipRow = renderUnitChips({
-    units: unitsOf(food),
-    lastGrams: baseItem && baseItem.grams,
-    grams,
-    onChange: updatePreview,
-  });
-  grams.addEventListener('input', () => {
-    updatePreview();
-    if (chipRow) chipRow.sync();
-  });
-  updatePreview();
-
-  const submit = el('button', {
-    className: 'btn btn--primary btn--block',
-    text: options.dishMode ? '就用这道菜' : '加入清单',
-    onClick: () => {
-      const value = Number(grams.value);
-      if (!Number.isFinite(value) || value <= 0) {
-        toast('请填写克数', 'error');
-        return;
-      }
-      if (typeof options.onSubmit === 'function') options.onSubmit(itemAt(value));
-    },
-  });
-
-  return el('div', { className: 'col portion-detail' },
-    el('div', { className: 'row row--between divider' },
-      el('div', { className: 'row' },
-        el('span', { className: 'strong', text: food.name }),
-        isDish(food) ? el('span', { className: 'pill pill--dish', text: '菜' }) : null,
-      ),
-      el('span', { className: 'muted', text: `每 100g ${fmtKcal(food.per100g && food.per100g.kcal)} kcal` }),
-    ),
-    chipRow ? chipRow.node : null,
-    el('label', { className: 'field' }, el('span', { className: 'field__label', text: '克数' }), grams),
-    preview,
-    el('div', { className: 'portion-ref', text: PORTION_REF_TEXT }),
-    submit,
-  );
-}
-
-// 复合菜在数据侧用 kind === 'dish' 标记（另一人并行补数据，字段可能暂时缺失）。
-// 判定只认这一个字段：缺失 / 其它值一律按原料处理，不抛错。
-export function isDish(food) {
-  return Boolean(food && food.kind === 'dish');
-}
-
-/** 整份克数：优先第一个常用单位（1 盘 ≈ 300g），缺省 200g。 */
-export function defaultDishGrams(food) {
-  const unit = unitsOf(food)[0];
-  return unit ? clampGrams(unit.grams) : 200;
-}
-
-/** 选中食物时份量框默认值：菜品按整份算，原料沿用首个单位或 100g。 */
-export function pickDefaultGrams(food) {
-  const unit = unitsOf(food)[0];
-  if (unit) return clampGrams(unit.grams);
-  return isDish(food) ? 200 : 100;
-}
-
-/** 搜索结果排序：菜品整体前置，两组内保持库内相对顺序。 */
-export function orderFoodsForPick(foods) {
-  const list = Array.isArray(foods) ? foods.filter(Boolean) : [];
-  return [...list.filter(isDish), ...list.filter((food) => !isDish(food))];
-}
-
-// 每 100g 数值换算到实际克数（计算统一走 nutrition.scaleFood，避免两套公式漂移）。
-function scaleFood(food, grams) {
-  const g = clampGrams(grams);
-  const p = (food && food.per100g) || {};
-  const scaled = scalePer100g(p, g);
-  const item = {
-    // 缺名字的食物（自定义 / 脏数据）不能把 undefined 漏进条目：渲染层会显示 undefined 字面量
-    name: typeof food.name === 'string' ? food.name : '',
-    grams: g,
-    kcal: scaled.kcal,
-    carb: scaled.carb,
-    protein: scaled.protein,
-    fat: scaled.fat,
-    foodId: food.id,
-  };
-  if (p.fiber != null) item.fiber = scaled.fiber;
-  if (p.sodium != null) item.sodium = scaled.sodium;
-  return item;
-}
-
-/** 整份合并：把清单里的全部条目换成选中的这一道菜（保留数组引用，调用方原地替换）。 */
-export function mergeToDish(items, food, grams) {
-  const current = Array.isArray(items) ? items : [];
-  if (!food) return current.map((item) => ({ ...item }));
-  const g = Number(grams) > 0 ? clampGrams(grams) : defaultDishGrams(food);
-  return [scaleFood(food, g)];
-}
-
-export function mergeConfirmMessage(itemCount, food) {
-  const name = food && food.name ? food.name : '这道菜';
-  return `当前 ${Math.max(0, Number(itemCount) || 0)} 项将被替换成「${name}」`;
-}
-
-/**
- * 替换条目：用户手选了一个新食物，把这一项换成它。
- * 克数沿用「修改」面板里的当前值；越界（<1 或 >2000）时回落到新食物的默认份量。
- * 营养按新食物的每 100g 重算，name/foodId 跟着换，confidence 记手选的「高」；
- * note 等其它字段原样保留（新食物缺 fiber/sodium 就不继承旧值，免得张冠李戴）。
- * 注：替换成手选食物后**不写 confidence**——那个字段表达的是「AI 识别的可信度」，
- * 手工挑选没有识别过程，标一个置信度反而是噪音；同时数据层白名单（js/pure.js 的 CONFIDENCE）
- * 只收 high/medium/low，写「高」会在归一化时被滤掉，等于两处都不一致。
- */
-export function replaceMealItem(item, food, grams) {
-  const base = item && typeof item === 'object' ? item : {};
-  const value = Number(grams);
-  const keep = Number.isFinite(value) && value >= 1 && value <= 2000 ? clampGrams(value) : pickDefaultGrams(food);
-  const merged = { ...base, ...scaleFood(food, keep) };
-  delete merged.confidence;
-  const per100g = (food && food.per100g) || {};
-  if (per100g.fiber == null) delete merged.fiber;
-  if (per100g.sodium == null) delete merged.sodium;
-  return merged;
-}
-
-/* ---------- 膳食纤维（SPEC §7 饮食：只显示摄取量，不设每日目标） ---------- */
-
-/**
- * 条目的纤维算不算「有数据」：null / 缺省 = 不知道，0 是「确实为 0」。
- * 不知道就不显示 —— 把缺数据显示成「纤 0」等于替食物库撒谎；
- * 非数字（手改过的脏库）同样算不知道，Number('abc') 之类折成 0 也是假数据。
- */
-export function hasFiber(item) {
-  if (!item || typeof item !== 'object' || item.fiber == null) return false;
-  return Number.isFinite(Number(item.fiber));
-}
-
-/** 条目行 meta 的纤维片段：` / 纤 6.2`；没有数据返回空串（不是 ` / 纤 0`）。 */
-export function fiberMetaSuffix(item) {
-  return hasFiber(item) ? ` / 纤 ${fmt1(item.fiber)}` : '';
-}
-
-/** 营养预览的纤维片段：` · 膳食纤维 6.2g`；没有数据返回空串。 */
-export function fiberPreviewSuffix(item) {
-  return hasFiber(item) ? ` · 膳食纤维 ${fmt1(item.fiber)}g` : '';
-}
-
-/**
- * 汇总纤维：只累加已知值，并把「有多少条缺数据」一起带出来。
- * known = 0 时 value 是 null —— 界面据此说「暂无数据」，而不是报一个看起来像
- * 「一点纤维都没吃」的 0。total 只数对象条目，半截写入的脏记录不算一项。
- */
-export function fiberTotals(items) {
-  let total = 0;
-  let known = 0;
-  let sum = 0;
-  for (const item of Array.isArray(items) ? items : []) {
-    if (!item || typeof item !== 'object') continue;
-    total += 1;
-    if (!hasFiber(item)) continue;
-    known += 1;
-    sum += Number(item.fiber);
-  }
-  return { value: known > 0 ? round1(sum) : null, known, total, missing: total - known };
-}
-
-/**
- * 汇总处的一句话：`6.2 g（部分食物无数据）` / `6.2 g` / `暂无数据`。
- * 这一天一条条目都没有时返回空串：整行不渲染，比写一个「暂无数据」占位干净。
- */
-export function fiberSummaryText(totals) {
-  const t = totals || {};
-  const total = Number(t.total) || 0;
-  const known = Number(t.known) || 0;
-  if (!total) return '';
-  if (!known) return '暂无数据';
-  return `${fmt1(t.value)} g${Number(t.missing) > 0 ? '（部分食物无数据）' : ''}`;
-}
-
-/** 每餐小计（「午餐 · 620 kcal」那一行）的纤维片段：一条数据都没有就什么都不加。 */
-export function fiberSubtotalSuffix(items) {
-  const t = fiberTotals(items);
-  if (!t.known) return '';
-  return ` · 纤 ${fmt1(t.value)}${t.missing > 0 ? '（部分食物无数据）' : ''}`;
-}
-
 /* ---------- 该餐目标（用户决策：目标要落到每一餐） ---------- */
-
-/** 与 views/dashboard.js 同口径的数字文本；两个视图各自持有，避免视图之间互相 import。 */
-function numText(n) {
-  const v = Number(n);
-  if (!Number.isFinite(v)) return '';
-  const r = Math.round(v * 10) / 10;
-  if (!Number.isFinite(r)) return '';
-  return Number.isInteger(r) ? String(r) : r.toFixed(1);
-}
 
 /** 每日目标载入守卫（与 dashboard 同口径）：接口未落地 / 读库抛错 → null。fetcher 只用于测试注入。 */
 export async function dailyTargetsOrNull(fetcher) {
@@ -477,24 +102,6 @@ export function mealTargetOf(targets, slot) {
   }
 }
 
-/** 目标行：`目标 600 kcal · 蛋白 45 g`（蛋白缺数据就不编，只留热量）。没有目标返回空串。 */
-export function mealTargetText(target) {
-  const kcal = Number(target && target.kcal);
-  if (!Number.isFinite(kcal) || kcal <= 0) return '';
-  const parts = [`目标 ${fmtKcal(kcal)} kcal`];
-  if (target && target.proteinG != null) parts.push(`蛋白 ${numText(target.proteinG)} g`);
-  return parts.join(' · ');
-}
-
-/** 对比行：`已记 520 / 目标 600 kcal`；没有目标就没有对比（snack / 降级时整块不渲染）。 */
-export function mealRecordedText(recordedKcal, target) {
-  const kcal = Number(target && target.kcal);
-  if (!Number.isFinite(kcal) || kcal <= 0) return '';
-  return `已记 ${fmtKcal(recordedKcal)} / 目标 ${fmtKcal(kcal)} kcal`;
-}
-
-/* ---------- 常吃套餐（SPEC §7 饮食：一键记入 + 存为套餐） ---------- */
-
 /** 只渲染前 6 个；脏数据（缺 name）直接丢掉，不占位。 */
 export function visibleTemplates(templates) {
   const list = Array.isArray(templates) ? templates.filter((t) => t && t.name) : [];
@@ -521,74 +128,6 @@ export function templateKcal(template) {
 export function dayTemplateSlots(template) {
   const meals = Array.isArray(template && template.meals) ? template.meals : [];
   return meals.map((meal) => slotLabel(meal && meal.slot).replace('餐', '')).join('+');
-}
-
-/** 弹层里的小表单：只收一个套餐名，空名视为取消。title/hint 让整日套餐复用同一张表单。 */
-function askTemplateName(defaultName, { title = '存为套餐', hint = '存下来以后，在饮食页点一下就能把这份清单记入当天；同名套餐会被覆盖' } = {}) {
-  const input = el('input', {
-    className: 'input', type: 'text', value: String(defaultName || ''), placeholder: '例如：午餐套餐',
-    attr: { maxlength: '20' },
-  });
-  return openSheet({
-    title,
-    content: el('div', { className: 'col' },
-      el('div', { className: 'muted', text: hint }),
-      el('label', { className: 'field' }, el('span', { className: 'field__label', text: '套餐名' }), input),
-    ),
-    actions: [{ text: '保存套餐', value: 'save', primary: true }, { text: '取消', value: null }],
-  }).then((value) => (value === 'save' ? String(input.value || '').trim() : ''));
-}
-
-/**
- * 「不对，改」的小表单：手写正确名字，或从食物库里挑一个（库里的写法能命中库值，营养更准）。
- * 返回纠正后的名字；取消 / 空名 / 挑菜又取消一律返回空串。
- */
-function askCorrectedName(recognizedName) {
-  const input = el('input', {
-    className: 'input', type: 'text', value: '', placeholder: '例如：鸭蛋',
-    attr: { maxlength: '30', 'aria-label': '正确的食物名' },
-  });
-  return openSheet({
-    title: '不对，改',
-    content: el('div', { className: 'col' },
-      el('div', { className: 'muted', text: '模型认成了「' + recognizedName + '」。写下正确的名字，App 会记住，下次识别到同一个名字时自动采用。' }),
-      el('label', { className: 'field' }, el('span', { className: 'field__label', text: '正确的食物名' }), input),
-    ),
-    actions: [
-      { text: '从库里选', value: 'pick' },
-      { text: '记住这个名字', value: 'save', primary: true },
-      { text: '取消', value: null },
-    ],
-  }).then(async (value) => {
-    if (value === 'pick') {
-      const pick = await openPickFoodSheet({ title: '选正确的食物' });
-      return pick && pick.food ? String(pick.food.name || '').trim() : '';
-    }
-    if (value !== 'save') return '';
-    return String(input.value || '').trim();
-  });
-}
-
-/**
- * 把清单里的一条换成纠正后的名字并重算营养：
- * 与识别链路共用 vision.applyFoodCorrections（名字替换 + 查库重算 + 查不到时保留原值并标记），
- * 所以「改完立刻看到的值」与「下次识别自动采用的值」不会出现两套口径。
- * baseValues = 该条目当前的值：库里查不到纠正后的食物时原样保留（标 correctionMiss）。
- */
-function correctedDraftItem(item, from, to) {
-  const base = { name: from, grams: item.grams };
-  for (const key of ['kcal', 'carb', 'protein', 'fat', 'fiber', 'sodium', 'confidence', 'kind']) {
-    if (item[key] != null) base[key] = item[key];
-  }
-  let next = null;
-  try {
-    const [first] = applyFoodCorrections([base], [{ from, to }]).items;
-    next = first && typeof first === 'object' ? first : null;
-  } catch {
-    next = null;
-  }
-  if (!next) return item;
-  return { ...next, grams: item.grams };
 }
 
 async function recordTemplate(template, date, reload) {
@@ -1060,51 +599,6 @@ function renderTemplateCard(templates, date, reload, dayMealCount) {
   );
 }
 
-/* ---------- 最近吃过 ---------- */
-
-/**
- * 最近吃过的条目 → 详情层需要的「类食物」对象。
- * 营养值按上次的克数折回每 100g；真正的换算仍走 baseItem，避免二次取整漂移。
- * 条目带 foodId 且能对上库内食物时，把常用份量一并带过去，最近吃过的详情层同样能选单位。
- */
-export function recentToFood(entry) {
-  const item = (entry && entry.item) || {};
-  const grams = Number(item.grams) > 0 ? Number(item.grams) : 100;
-  const per100g = {};
-  for (const key of ['kcal', 'carb', 'protein', 'fat', 'fiber', 'sodium']) {
-    if (item[key] == null) continue;
-    per100g[key] = (Number(item[key]) || 0) * 100 / grams;
-  }
-  const out = {
-    id: item.foodId,
-    name: String((entry && entry.name) || item.name || '食物'),
-    per100g,
-  };
-  const food = foodById(item.foodId);
-  if (food) out.units = unitsOf(food);
-  return out;
-}
-
-/** 搜索结果单行：菜品带「菜」徽标，原料不带；主单位并进元信息行，保持两行以内。 */
-export function renderPickRow(food, onPick) {
-  const meta = [`${fmtKcal(food.per100g && food.per100g.kcal)} kcal / 100g`];
-  const unitText = mainUnitText(food);
-  if (unitText) meta.push(unitText);
-  return el('button', {
-    className: 'list__item pick-item', type: 'button',
-    onClick: onPick,
-  },
-    el('div', { className: 'list__item--main' },
-      el('div', { className: 'row' },
-        el('span', { className: 'strong', text: food.name }),
-        isDish(food) ? el('span', { className: 'pill pill--dish', text: '菜' }) : null,
-      ),
-      el('div', { className: 'list__item--meta', text: meta.join(' · ') }),
-    ),
-    el('span', { className: 'muted', text: '选择' }),
-  );
-}
-
 function dataUrlToBlob(dataUrl, mime = 'image/jpeg') {
   const [head, body] = String(dataUrl).split(',');
   const isBase64 = /;base64$/i.test(head || '');
@@ -1112,369 +606,6 @@ function dataUrlToBlob(dataUrl, mime = 'image/jpeg') {
   const bytes = new Uint8Array(raw.length);
   for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i);
   return new Blob([bytes], { type: mime });
-}
-
-function confidencePill(confidence) {
-  if (confidence === 'high') return el('span', { className: 'pill pill--ok', text: '高置信' });
-  if (confidence === 'low') return el('span', { className: 'pill pill--warn', text: '低置信' });
-  return el('span', { className: 'pill', text: '中置信' });
-}
-
-function totalsBlock(items) {
-  const t = sumItems(items);
-  return el('div', { className: 'grid-2 totals' },
-    el('div', { className: 'stat' },
-      el('div', { className: 'stat__line' }, el('span', { className: 'stat__value stat__value--sm', text: fmtKcal(t.kcal) }), el('span', { className: 'stat__unit', text: 'kcal' })),
-      el('div', { className: 'stat__label', text: '热量' }),
-    ),
-    el('div', { className: 'stat' },
-      el('div', { className: 'stat__line' }, el('span', { className: 'stat__value stat__value--sm', text: fmt1(t.carb) }), el('span', { className: 'stat__unit', text: 'g' })),
-      el('div', { className: 'stat__label', text: '碳水' }),
-    ),
-    el('div', { className: 'stat' },
-      el('div', { className: 'stat__line' }, el('span', { className: 'stat__value stat__value--sm', text: fmt1(t.protein) }), el('span', { className: 'stat__unit', text: 'g' })),
-      el('div', { className: 'stat__label', text: '蛋白质' }),
-    ),
-    el('div', { className: 'stat' },
-      el('div', { className: 'stat__line' }, el('span', { className: 'stat__value stat__value--sm', text: fmt1(t.fat) }), el('span', { className: 'stat__unit', text: 'g' })),
-      el('div', { className: 'stat__label', text: '脂肪' }),
-    ),
-  );
-}
-
-// 可编辑清单：改克数、删单项、整份合并成一道菜、实时合计、选餐次、保存。
-// 返回 'saved' | 'add' | null。AI 识别与手动添加共用同一张表（只有标题/来源不同）。
-export async function openDraftSheet(initialItems, meta) {
-  // 在异步作用域先取偏移：内部的 content 回调不是 async，不能在里面 await。
-  const slotOffset = await slotOffsetOf();
-  const items = initialItems.map((i) => ({ ...i }));
-  // 存套餐后让调用方重画饮食页（弹层挂在 body 上，重画不会把它冲掉）。
-  const notifyTemplatesChanged = async () => {
-    if (typeof meta.onTemplateSaved === 'function') await meta.onTemplateSaved();
-  };
-  return openSheet({
-    title: meta.source === 'ai' ? '识别结果（可编辑）' : '确认食物',
-    actions: [],
-    content: ({ close }) => {
-      const listNode = el('div', { className: 'list' });
-      const totalsNode = el('div', {});
-      const slotSelect = el('select', { className: 'select' },
-        SLOTS.map((s) => el('option', { value: s.value, text: s.label })),
-      );
-      slotSelect.value = meta.slot || defaultSlot(slotOffset);
-
-      // 「不对，改」（A）：把这一条换成用户写/选的名字，并把「识别出的原名 → 纠正名」记进 meta，
-      // 下次识别到同一个原名时自动采用（归一化与 200 条上限都在 pure.js / store.js）。
-      // 认错一次改一次，改完立刻按纠正后的食物重算；库里查不到则保留原值并在行内标注。
-      const runCorrection = async (index) => {
-        const current = items[index];
-        if (!current || typeof current !== 'object') return;
-        const from = typeof current.correctedFrom === 'string' && current.correctedFrom
-          ? current.correctedFrom
-          : itemLabel(current);
-        if (!from) return;
-        const to = await askCorrectedName(from);
-        if (!to) return;
-        if (to.trim().toLowerCase() === from.trim().toLowerCase()) return;
-        try {
-          await rememberFoodCorrection({ from, to });
-        } catch (err) {
-          toast('记住纠正失败：' + (err && err.message ? err.message : err), 'error');
-          return;
-        }
-        items[index] = correctedDraftItem(current, from, to);
-        toast('已记住「' + from + ' → ' + to + '」，下次识别会自动采用', 'ok');
-        repaint();
-      };
-
-      const repaint = () => {
-        clear(listNode);
-        items.forEach((item, index) => {
-          const grams = el('input', {
-            className: 'input input--grams', type: 'number', inputmode: 'decimal',
-            min: '1', max: '2000', step: '1', value: String(item.grams),
-            attr: { 'aria-label': `${item.name} 克数` },
-          });
-          grams.addEventListener('change', () => {
-            items[index] = rescaleItem(items[index], grams.value);
-            grams.value = String(items[index].grams);
-            repaint();
-          });
-          const del = el('button', {
-            className: 'btn btn--ghost btn--sm btn--danger', text: '删',
-            attr: { 'aria-label': `删除 ${item.name}` },
-            onClick: () => { items.splice(index, 1); repaint(); },
-          });
-          // 纠正过的条目：名字已经是用户写法，这里把「原名 → 现名」摊开，查不到库值时说明营养仍是原值。
-          const correctionNote = typeof item.correctedFrom === 'string' && item.correctedFrom
-            ? (item.correctionMiss
-              ? '已纠正：' + item.correctedFrom + ' → ' + item.name + '（库里没有这个食物，营养值仍是原值）'
-              : '已纠正：' + item.correctedFrom + ' → ' + item.name)
-            : '';
-          const fix = el('button', {
-            className: 'btn btn--ghost btn--sm', text: '不对，改',
-            attr: { 'aria-label': '纠正「' + item.name + '」的识别结果' },
-            onClick: () => {
-              runCorrection(index).catch((err) => toast('纠正失败：' + (err && err.message ? err.message : err), 'error'));
-            },
-          });
-          listNode.appendChild(el('div', { className: 'list__item item-row' },
-            el('div', { className: 'col item-row__main' },
-              el('div', { className: 'row' },
-                el('span', { className: 'strong', text: item.name }),
-                item.confidence ? confidencePill(item.confidence) : null,
-              ),
-              el('div', { className: 'list__item--meta', text: `${fmtKcal(item.kcal)} kcal · 碳 ${fmt1(item.carb)} · 蛋 ${fmt1(item.protein)} · 脂 ${fmt1(item.fat)}${fiberMetaSuffix(item)}` }),
-              correctionNote ? el('div', { className: 'muted', text: correctionNote }) : null,
-            ),
-            el('div', { className: 'row item-row__edit' }, grams, el('span', { className: 'muted', text: 'g' }), fix, del),
-          ));
-        });
-        clear(totalsNode);
-        totalsNode.appendChild(totalsBlock(items));
-      };
-      repaint();
-
-      // 模型常把一道家常菜拆成多个原料（鸡蛋 + 菠菜），这里给一条「还原成一道菜」的出口。
-      const runMerge = async () => {
-        if (!items.length) {
-          toast('清单是空的，先加点食物', 'error');
-          return;
-        }
-        const pick = await openPickFoodSheet({ title: '整份是一道菜', mode: 'dish' });
-        if (!pick || !pick.food) return;
-        const ok = await confirmDialog({
-          title: '整份是一道菜？',
-          message: mergeConfirmMessage(items.length, pick.food),
-          okText: '替换',
-        });
-        if (!ok) return;
-        const merged = mergeToDish(items, pick.food, pick.item && pick.item.grams);
-        items.splice(0, items.length, ...merged);
-        toast(`已记成一道菜：${items[0] ? items[0].name : ''}`, 'ok');
-        repaint();
-      };
-      // 把这份清单固化下来，下次在饮食页一键记入。
-      const saveAsTemplate = async () => {
-        if (!items.length) {
-          toast('清单是空的，先加点食物', 'error');
-          return;
-        }
-        const name = await askTemplateName(`${slotLabel(slotSelect.value)}套餐`);
-        if (!name) return;
-        try {
-          await saveMealTemplate({ name, slot: slotSelect.value, items: items.map((i) => ({ ...i })) });
-          toast(`已存为套餐 · ${name}`, 'ok');
-          await notifyTemplatesChanged();
-        } catch (err) {
-          toast(`保存套餐失败：${err && err.message ? err.message : err}`, 'error');
-        }
-      };
-
-      const mergeBar = el('div', { className: 'merge-bar merge-bar--split' },
-        el('button', {
-          className: 'btn btn--ghost merge-bar__btn',
-          text: '存为套餐',
-          attr: { 'aria-label': '把这份清单存为常吃套餐' },
-          onClick: () => {
-            saveAsTemplate().catch((err) => toast(`保存套餐失败：${err && err.message ? err.message : err}`, 'error'));
-          },
-        }),
-        el('button', {
-          className: 'btn btn--ghost merge-bar__btn',
-          text: '整份是一道菜',
-          attr: { 'aria-label': '整份是一道菜：用库里的一道菜替换整个清单' },
-          onClick: () => {
-            runMerge().catch((err) => toast(`合并失败：${err && err.message ? err.message : err}`, 'error'));
-          },
-        }),
-      );
-
-      const saveBtn = el('button', { className: 'btn btn--primary btn--block', text: '保存到当日' });
-      saveBtn.addEventListener('click', async () => {
-        if (!items.length) {
-          toast('清单是空的，先加点食物', 'error');
-          return;
-        }
-        saveBtn.disabled = true;
-        saveBtn.textContent = '保存中…';
-        try {
-          let photoId;
-          if (meta.photo) {
-            // 存压缩后的图，避免把原图（数 MB）塞进 IndexedDB。
-            photoId = await savePhoto(meta.photo.blob, meta.photo.mime);
-          }
-          await logMeal({
-            date: meta.date,
-            slot: slotSelect.value,
-            items: items.map((i) => ({ ...i })),
-            photoId,
-            source: meta.source,
-            rawAiText: meta.raw || undefined,
-          });
-          toast('已保存到当日饮食', 'ok');
-          close('saved');
-        } catch (err) {
-          toast(`保存失败：${err && err.message ? err.message : err}`, 'error');
-          saveBtn.disabled = false;
-          saveBtn.textContent = '保存到当日';
-        }
-      });
-
-      return el('div', { className: 'col' },
-        meta.raw ? el('details', { className: 'details' },
-          el('summary', { className: 'muted', text: '查看模型原文' }),
-          el('pre', { className: 'details__pre', text: meta.raw }),
-        ) : null,
-        mergeBar,
-        listNode,
-        totalsNode,
-        el('div', { className: 'divider' }),
-        el('label', { className: 'field' }, el('span', { className: 'field__label', text: '记到哪一餐' }), slotSelect),
-        saveBtn,
-        meta.source === 'manual' ? el('button', {
-          className: 'btn btn--ghost btn--block', text: '继续添加',
-          onClick: () => close('add'),
-        }) : null,
-      );
-    },
-  });
-}
-
-/**
- * 最近吃过的条目 → 搜索 boost 的名字集合。
- * 脏返回（非数组 / 条目名字不是字符串）一律当空：这个名字集合只用来「排前面」，
- * 任何一个用例都不该因为历史数据长歪而让搜索报错。
- */
-export function recentNamesForBoost(entries) {
-  if (!Array.isArray(entries)) return [];
-  const out = [];
-  for (const entry of entries) {
-    const name = entry && typeof entry === 'object' ? entry.name : '';
-    if (typeof name === 'string' && name.trim()) out.push(name);
-  }
-  return out;
-}
-
-// 食物搜索 + 份量选择，解析为 { food, item }（item 为按克数算好的 MealItem）或 null。
-// mode === 'dish' 时给的是「整份替换」语境：文案改成挑一道菜，数据侧没菜时也照常可选原料。
-function openPickFoodSheet({ title = '手动添加', mode = 'pick' } = {}) {
-  const isDishMode = mode === 'dish';
-  return openSheet({
-    title,
-    actions: [],
-    content: ({ close }) => {
-      const search = el('input', { className: 'input', type: 'search', placeholder: isDishMode ? '搜索菜名，如「菠菜炒鸡蛋」' : '搜索食物，如「米饭」「鸡蛋」' });
-      const results = el('div', { className: 'list pick-list' });
-      const detail = el('div', { className: 'col' });
-      const recentBox = el('div', { className: 'col recent-block' });
-
-      // options.grams 覆盖默认份量（最近吃过用上次的克数）；
-      // options.baseItem 有值时按它等比缩放，保住上次记录里的原始数值。
-      const showDetail = (food, options = {}) => {
-        clear(detail);
-        detail.appendChild(renderPortionDetail(food, {
-          baseItem: options.baseItem || null,
-          grams: options.grams,
-          dishMode: isDishMode,
-          onSubmit: (item) => close({ food, item }),
-        }));
-      };
-
-      // 搜索 boost 用的名字（历史添加过的排前面）。读不到就一直是空数组：搜索照常，只是不 boost。
-      let boostNames = [];
-
-      // 「最近吃过」：无数据整块不渲染；默认折叠成一行，点开才 inline 展开。
-      // 折叠时不建行节点，弹层一打开不会先被 8 条历史占满一屏。
-      const showRecent = (entries) => {
-        if (isDishMode) return;
-        if (!Array.isArray(entries) || !entries.length) return;
-        const rows = entries.slice(0, RECENT_LIMIT);
-        const list = el('div', { className: 'list recent-list' });
-        for (const entry of rows) {
-          const item = entry.item || {};
-          list.appendChild(el('button', {
-            className: 'list__item recent-item',
-            type: 'button',
-            attr: { 'aria-label': `编辑 ${entry.name} 的份量` },
-            onClick: () => showDetail(recentToFood(entry), { grams: item.grams, baseItem: item }),
-          },
-            el('div', { className: 'list__item--main' },
-              el('div', { className: 'strong', text: entry.name }),
-              el('div', { className: 'list__item--meta', text: `上次 ${entry.lastDate} · ${fmtKcal(item.kcal)} kcal / ${fmtKcal(item.grams)} g` }),
-            ),
-            el('span', { className: 'muted', text: '份量' }),
-          ));
-        }
-        const caret = el('span', { className: 'recent-head__caret', text: '▼', attr: { 'aria-hidden': 'true' } });
-        const toggle = el('button', {
-          className: 'recent-head',
-          type: 'button',
-          attr: { 'aria-expanded': 'false', 'aria-label': `展开最近吃过（${rows.length} 条）` },
-          onClick: () => {
-            const open = toggle.getAttribute('aria-expanded') !== 'true';
-            toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
-            toggle.setAttribute('aria-label', `${open ? '收起' : '展开'}最近吃过（${rows.length} 条）`);
-            caret.textContent = open ? '▲' : '▼';
-            if (open) recentBox.appendChild(list);
-            else list.remove();
-          },
-        },
-          el('span', { text: `最近吃过 (${rows.length})` }),
-          caret,
-        );
-        clear(recentBox);
-        recentBox.appendChild(toggle);
-      };
-
-      // 只读一次最近吃过：折叠区用它渲染，搜索用它做 boost。
-      // 抛错 / 脏返回只影响这两处「锦上添花」的部分 —— 搜索本身绝不能被它带崩。
-      const loadRecent = async () => {
-        let entries = [];
-        try {
-          entries = await recentFoodItems(RECENT_LIMIT);
-        } catch {
-          entries = [];
-        }
-        boostNames = recentNamesForBoost(entries);
-        showRecent(entries);
-        // 名字晚到：用户已经开始搜了，就按新的 boost 重画一次。
-        if (search.value.trim()) runSearch();
-      };
-
-      const runSearch = () => {
-        const keyword = search.value.trim();
-        // 只在搜索框有内容时 boost；空搜索走既有热门口径（不受历史影响）。
-        const options = keyword && boostNames.length ? { boost: boostNames } : undefined;
-        const foods = orderFoodsForPick(searchFoods(keyword, 20, options));
-        clear(results);
-        if (!foods.length) {
-          results.appendChild(el('div', { className: 'empty', text: '没有匹配的食物，换个关键词试试' }));
-          return;
-        }
-        for (const food of foods) {
-          results.appendChild(renderPickRow(food, () => showDetail(food)));
-        }
-      };
-
-      // 输入即筛，200ms 防抖避免每敲一个字都重排 100+ 条。
-      let timer = 0;
-      search.addEventListener('input', () => {
-        window.clearTimeout(timer);
-        timer = window.setTimeout(runSearch, 200);
-      });
-      runSearch();
-      loadRecent();
-
-      return el('div', { className: 'col' },
-        search,
-        el('div', { className: 'muted', text: isDishMode ? '选一道菜，整份清单会替换成它（菜品排在前面）' : '从内置食物库选择，营养值按克数换算' }),
-        results,
-        detail,
-        recentBox,
-      );
-    },
-  });
 }
 
 // 带可取消遮罩的异步任务：返回 { value } | { error } | { cancelled }。
@@ -1501,20 +632,26 @@ async function withLoading(title, task) {
   return first;
 }
 
-// 无 Key 时不进请求，直接给去设置页的出口（SPEC §9）。
-async function offerApiKeyHelp(date, reload) {
+// 无 Key 时不进请求，直接给直达识别设置的出口并保留原日期/草稿（A06）。
+async function offerApiKeyHelp(date, reload, draftContext = null) {
   const action = await openSheet({
-    title: '还没配置 API Key',
+    title: '还没配置识别服务',
     content: el('div', { className: 'col' },
-      el('div', { className: 'muted', text: '拍照识别需要阿里百炼 DashScope 的 API Key。Key 只保存在本机 IndexedDB，只用于直连识别接口。' }),
+      el('div', { className: 'muted', text: '拍照识别需要阿里百炼 DashScope API Key。Key 仅保存在本机 IndexedDB；拍照识别发送压缩照片，点击 AI 估算只发送输入的食物名。无需 Key 也可先手动添加。' }),
     ),
     actions: [
-      { text: '去设置页填写', value: 'settings', primary: true },
-      { text: '先手动添加', value: 'manual' },
+      { text: '先手动添加', value: 'manual', primary: true },
+      { text: '去配置识别', value: 'settings' },
       { text: '取消', value: null },
     ],
   });
-  if (action === 'settings') go('#/settings');
+  if (action === 'settings') {
+    if (draftContext && Array.isArray(draftContext.items) && draftContext.items.length) {
+      const account = await currentAccount().catch(() => null);
+      stashFoodDraft({ accountId: account?.id, date, slot: draftContext.slot, items: draftContext.items, source: draftContext.source });
+    }
+    go(visionSettingsHash(date));
+  }
   if (action === 'manual') await manualFlow(date, reload);
 }
 
@@ -1612,14 +749,25 @@ async function startPhoto(file, date, reload) {
   await attempt(file);
 }
 
-async function manualFlow(date, reload) {
-  const picked = [];
-  for (;;) {
-    const pick = await openPickFoodSheet();
-    if (!pick || !pick.item) break;
-    picked.push(pick.item);
+async function manualFlow(date, reload, initial = null, focusSearch = false, slot) {
+  const owner = getDbName();
+  const route = window.location?.hash;
+  let picked = initial ? (Array.isArray(initial) ? initial : [initial]).map(item => ({ ...item })) : [];
+  let searchFirst = !initial;
+  while (owner === getDbName()) {
+    if (searchFirst) {
+      const pick = await openPickFoodSheet({
+        basket: picked, focusSearch, onSettings: () => go(visionSettingsHash(date)),
+      });
+      if (owner !== getDbName() || window.location?.hash !== route) return;
+      if (pick?.item) picked.push(pick.item);
+      // 关闭选择器只取消本次搜索，已有条目仍回到原餐次复核。
+      if (!picked.length) return;
+    }
+    searchFirst = true;
     const action = await openDraftSheet(picked, {
-      date, source: 'manual', slot: defaultSlot(await slotOffsetOf()), onTemplateSaved: reload,
+      date, source: 'manual', slot, onTemplateSaved: reload,
+      onContinue: (items, currentSlot) => { picked = items; slot = currentSlot; },
     });
     if (action === 'saved') { await reload(); return; }
     if (action === 'add') continue;
@@ -1627,250 +775,234 @@ async function manualFlow(date, reload) {
   }
 }
 
-/** 条目在界面上的名字：脏记录（缺 name / 非字符串）不给 undefined，退化成空串。 */
-function itemLabel(item) {
-  return item && typeof item === 'object' && typeof item.name === 'string' ? item.name.trim() : '';
-}
+/* ---------- B04 高效录入：复制昨日餐次 / 常吃推荐 / 中文文字快录 / 营养标签 ---------- */
 
-/** 这一项是不是这餐里最后一个能渲染的条目（后面再没有别的对象条目）。 */
-function isLastRenderableItem(items, index) {
-  return !(Array.isArray(items) ? items : []).some((it, i) => i !== index && it && typeof it === 'object');
-}
-
-/**
- * 删条目的二次确认：列表直删与「修改」面板内删除共用这一份文案 ——
- * 两处说同一句话，改文案只改这一个地方，不会只改到一边。
- */
-function confirmRemoveItem(item, index, items) {
-  const name = itemLabel(item) || '这一项';
-  return confirmDialog({
-    title: '删除这一项？',
-    message: isLastRenderableItem(items, index)
-      ? `${name} · 这是这一餐的最后一项，整餐会一起删掉`
-      : `${name} · ${fmtKcal(item.grams)}g`,
-    okText: '删除',
-  });
-}
-
-/**
- * 删整餐的二次确认：餐卡列表与整日套餐编辑层共用这一份文案 ——
- * 两处说同一句话，改文案只改这一个地方，不会只改到一边。
- */
-function confirmRemoveMeal(meal) {
-  return confirmDialog({
-    title: '删除这一餐？',
-    message: `${slotLabel(meal && meal.slot)} · ${((meal && meal.items) || []).length} 项`,
-    okText: '删除',
-  });
-}
-
-/**
- * 餐卡列表上的直删：删一条不用先打开「修改」面板。
- * 二次确认与面板内删除同源，删除本身也走同一个 removeMealItem ——
- * 「删最后一项连整餐一起删」的提示因此不可能出现两种说法。
- */
-async function removeItemFromList(meal, index, reload) {
-  const items = Array.isArray(meal.items) ? meal.items : [];
-  const item = items[index];
-  // 脏记录防御：非对象条目没有可删的内容，提示一句就退（索引仍是原始数组位置）。
-  if (!item || typeof item !== 'object') {
-    toast('这一项读不出来，刷新后再试', 'error');
+async function copyYesterdayFlow(date, reload) {
+  const yesterday = shiftDate(date, -1);
+  const ySummary = await daySummary(yesterday);
+  const meals = Array.isArray(ySummary.meals) ? ySummary.meals : [];
+  if (!meals.length) {
+    toast(`${fmtDateCN(yesterday)} 没有可复制的餐次`, 'info');
     return;
   }
-  if (!(await confirmRemoveItem(item, index, items))) return;
-  await removeMealItem(meal, index, reload);
-}
-
-// 「修改」面板：改克数（单位 chip + 克数 + 实时预览 + 目测参考）/ 替换食物 / 删除这一项。
-// index 始终是原始 items 数组里的位置 —— 列表渲染层传进来的索引语义不变。
-async function editMealPortion(meal, index, reload) {
-  const items = Array.isArray(meal.items) ? meal.items : [];
-  const item = items[index];
-  // 脏记录防御：非对象条目没有可编辑的内容，提示一句就退，不让 undefined 漏进面板。
-  if (!item || typeof item !== 'object') {
-    toast('这一项读不出来，刷新后再试', 'error');
-    return;
-  }
-  const grams = el('input', { className: 'input', type: 'number', value: String(item.grams), min: '1', max: '2000', step: '1' });
-  const preview = el('div', { className: 'muted portion-preview' });
-  const update = () => {
-    const next = rescaleItem(item, grams.value);
-    // rescaleItem 只缩放已有的键：缺 fiber 的条目预览里也不会凭空出现纤维。
-    preview.textContent = `${fmtKcal(next.kcal)} kcal · 碳水 ${fmt1(next.carb)}g · 蛋白质 ${fmt1(next.protein)}g · 脂肪 ${fmt1(next.fat)}g${fiberPreviewSuffix(next)}`;
-  };
-  // 条目存的是 foodId：能对上库内食物就把它的常用单位摆出来，选中即换算克数。
-  const food = foodById(item.foodId);
-  const chipRow = renderUnitChips({ units: unitsOf(food), grams, onChange: update });
-  grams.addEventListener('input', () => {
-    update();
-    if (chipRow) chipRow.sync();
-  });
-  update();
-
-  // 替换食物要先记下面板里的当前克数：选完新食物按它重算，越界才回落新食物的默认份量。
-  let gramsAtClose = String(grams.value);
-  let closeSheet = () => {};
+  const checks = meals.map((m) => ({
+    meal: m,
+    input: el('input', { type: 'checkbox', checked: true, attr: { 'aria-label': `复制${slotLabel(m.slot)}` } }),
+  }));
+  const scaleSelect = el('select', { className: 'select', attr: { 'aria-label': '份量倍率' } },
+    [0.5, 1, 1.25, 1.5, 2].map((v) => el('option', { value: String(v), text: `${v}× 份量` })),
+  );
+  scaleSelect.value = '1';
+  let saving = false;
   const action = await openSheet({
-    title: `修改 · ${item.name}`,
+    title: `复制昨日餐次（${fmtDateCN(yesterday)}）`,
     content: ({ close }) => {
-      closeSheet = close;
+      const btn = el('button', { className: 'btn btn--primary btn--block', text: '确认复制到当日' });
+      btn.addEventListener('click', async () => {
+        if (saving) return;
+        const selected = checks.filter((c) => c.input.checked).map((c) => c.meal);
+        if (!selected.length) { toast('请至少选择一餐', 'error'); return; }
+        const mult = Number(scaleSelect.value) || 1;
+        saving = true;
+        btn.disabled = true;
+        try {
+          for (const meal of selected) {
+            const nextItems = (meal.items || []).map((it) => rescaleItem(it, Math.round((Number(it.grams) || 100) * mult)));
+            await logMeal({ date, slot: meal.slot, items: nextItems, source: 'manual' });
+          }
+          toast(`已复制 ${selected.length} 餐（${mult}×）`, 'ok');
+          close('saved');
+          await reload(date);
+        } catch (err) {
+          toast(`复制失败：${err && err.message ? err.message : err}`, 'error');
+          saving = false;
+          btn.disabled = false;
+        }
+      });
       return el('div', { className: 'col' },
-        chipRow ? chipRow.node : null,
-        el('label', { className: 'field' }, el('span', { className: 'field__label', text: '克数' }), grams),
-        preview,
-        el('div', { className: 'portion-ref', text: PORTION_REF_TEXT }),
-        el('button', {
-          className: 'btn btn--ghost btn--block', type: 'button', text: '替换食物',
-          attr: { 'aria-label': `把 ${item.name} 换成别的食物` },
-          onClick: () => {
-            gramsAtClose = String(grams.value);
-            closeSheet('replace');
-          },
-        }),
+        el('div', { className: 'muted', text: '勾选要复制的餐次并确认份量倍率，不会重复保存。' }),
+        checks.map(({ meal, input }) => el('label', { className: 'row row--between detail-row' },
+          el('span', { className: 'row' },
+            input,
+            el('span', { text: `${slotLabel(meal.slot)} · ${((meal.items || []).map((i) => i.name).join('、')).slice(0, 18)}` }),
+          ),
+          el('span', { className: 'muted', text: `${fmtKcal(sumItems(meal.items || []).kcal)} kcal` }),
+        )),
+        el('label', { className: 'field' }, el('span', { className: 'field__label', text: '份量倍率' }), scaleSelect),
+        btn,
       );
     },
+    actions: [{ text: '取消', value: null }],
+  });
+  void action;
+}
+
+async function quickTextFlow(date, reload) {
+  const input = el('textarea', {
+    className: 'input',
+    placeholder: '例如：两个鸡蛋、一杯牛奶、一个馒头',
+    attr: { rows: '3', 'aria-label': '输入这一餐吃了什么' },
+  });
+  const preview = el('div', { className: 'col' });
+  let lastParsed = { items: [], unrecognized: [] };
+  const paintPreview = () => {
+    clear(preview);
+    lastParsed = parseChineseMealText(input.value);
+    if (!lastParsed.items.length && !lastParsed.unrecognized.length) {
+      preview.appendChild(el('div', { className: 'muted', text: '纯本地解析，不调用外部接口；未识别项可随后手动补填。' }));
+      return;
+    }
+    for (const it of lastParsed.items) {
+      preview.appendChild(el('div', { className: 'detail-row' },
+        el('span', { text: `${it.name} · ${it.grams}g（${it.portionLabel || ''}）` }),
+        el('span', { className: 'muted', text: `${it.kcal} kcal` }),
+      ));
+    }
+    if (lastParsed.unrecognized.length) {
+      preview.appendChild(el('div', {
+        className: 'muted trend-up',
+        text: `未识别（不会虚构数值，请手填）：${lastParsed.unrecognized.map((u) => u.raw).join('、')}`,
+      }));
+    }
+  };
+  input.addEventListener('input', paintPreview);
+  paintPreview();
+
+  const choice = await openSheet({
+    title: '文字快录（本地解析）',
+    content: el('div', { className: 'col' },
+      input,
+      preview,
+    ),
     actions: [
-      { text: '保存', value: 'save', primary: true },
-      { text: '删除这一项', value: 'delete', danger: true },
+      { text: '确认份量并继续', value: 'confirm', primary: true },
       { text: '取消', value: null },
     ],
   });
-  if (action === 'delete') {
-    // 危险操作：先问一句（文案与列表直删共用）。删掉最后一条能渲染的条目后这一餐就空了，连整餐一起删。
-    if (!(await confirmRemoveItem(item, index, items))) return;
-    await removeMealItem(meal, index, reload);
+  if (choice !== 'confirm') return;
+  if (!lastParsed.items.length) {
+    toast('未识别到食物，请换个说法或手动添加', 'error');
     return;
   }
-  if (action === 'replace') {
-    await replaceMealItemFlow(meal, index, item, gramsAtClose, reload);
-    return;
-  }
-  if (action !== 'save') return;
-  const nextItems = items.map((it, i) => (i === index ? rescaleItem(it, grams.value) : it));
-  try {
-    await updateMeal(meal.id, { items: nextItems });
-    toast('份量已更新', 'ok');
-    await reload();
-  } catch (err) {
-    toast(`更新失败：${err && err.message ? err.message : err}`, 'error');
-  }
+  await manualFlow(date, reload, lastParsed.items);
 }
 
-// 删除这一项：剩下的条目里再没有能渲染的对象时，这一餐已经空了，连整餐一起删。
-async function removeMealItem(meal, index, reload) {
-  const items = Array.isArray(meal.items) ? meal.items : [];
-  const rest = items.filter((_, i) => i !== index);
-  const hasItemLeft = rest.some((it) => it && typeof it === 'object');
-  try {
-    if (hasItemLeft) {
-      await updateMeal(meal.id, { items: rest });
-      toast('已删除这一项', 'ok');
-    } else {
-      await deleteMeal(meal.id);
-      toast('已删除最后一项，整餐已移除', 'ok');
-    }
-    await reload();
-  } catch (err) {
-    toast(`删除失败：${err && err.message ? err.message : err}`, 'error');
-  }
-}
-
-// 替换食物：复用既有的食物搜索弹层（openPickFoodSheet），选中后整项换成新食物。
-async function replaceMealItemFlow(meal, index, item, rawGrams, reload) {
-  const pick = await openPickFoodSheet({ title: '换成别的食物', mode: 'pick' });
-  if (!pick || !pick.food) return;
-  const next = replaceMealItem(item, pick.food, rawGrams);
-  // 只替换原始数组里的这一格，其余条目原样带回去。
-  const items = Array.isArray(meal.items) ? meal.items : [];
-  const nextItems = items.map((it, i) => (i === index ? next : it));
-  try {
-    await updateMeal(meal.id, { items: nextItems });
-    toast(`已换成 ${next.name}`, 'ok');
-    await reload();
-  } catch (err) {
-    toast(`替换失败：${err && err.message ? err.message : err}`, 'error');
-  }
-}
-
-function renderMealCard(meal, reload, mealTarget) {
-  const card = el('div', { className: 'card' },
-    el('div', { className: 'card__head' },
-      el('div', { className: 'row' },
-        el('span', { className: 'card__title', text: slotLabel(meal.slot) }),
-        el('span', { className: 'pill', text: meal.source === 'ai' ? 'AI' : '手动' }),
-      ),
-      el('div', { className: 'row' },
-        el('span', { className: 'muted', text: meal.createdAt ? fmtTime(meal.createdAt) : '' }),
-        el('button', {
-          className: 'btn btn--ghost btn--sm btn--danger', text: '删整餐',
-          onClick: async () => {
-            // 二次确认与整日套餐编辑层里的「删整餐」同源（confirmRemoveMeal），文案不会出现两种说法。
-            const ok = await confirmRemoveMeal(meal);
-            if (!ok) return;
-            try {
-              await deleteMeal(meal.id);
-              toast('已删除整餐', 'ok');
-              await reload();
-            } catch (err) {
-              toast(`删除失败：${err && err.message ? err.message : err}`, 'error');
-            }
-          },
-        }),
-      ),
-    ),
+async function nutritionLabelFlow(date, reload) {
+  const nameIn = el('input', { className: 'input', type: 'text', placeholder: '例如：无糖酸奶' });
+  const basisSel = el('select', { className: 'select' },
+    el('option', { value: 'per100g', text: '每 100g / 100ml' }),
+    el('option', { value: 'perServing', text: '每份' }),
   );
-  const mealItems = Array.isArray(meal.items) ? meal.items : [];
-  // 该餐目标 + 「已记 / 目标」：snack 与降级（拿不到目标）时整块不渲染 —— 不写 0、不写 —。
-  const targetText = mealTargetText(mealTarget);
-  if (targetText) {
-    card.appendChild(el('div', { className: 'col meal-target' },
-      el('div', { className: 'label', text: targetText }),
-      el('div', { className: 'muted', text: mealRecordedText(sumItems(mealItems).kcal, mealTarget) }),
-    ));
+  const servingIn = el('input', { className: 'input', type: 'number', inputmode: 'decimal', value: '100', placeholder: '每份克数' });
+  const intakeIn = el('input', { className: 'input', type: 'number', inputmode: 'decimal', value: '100', placeholder: '实际食用克数' });
+  const energyIn = el('input', { className: 'input', type: 'number', inputmode: 'decimal', placeholder: '能量值' });
+  const energyUnit = el('select', { className: 'select' },
+    el('option', { value: 'kcal', text: 'kcal（千卡）' }),
+    el('option', { value: 'kJ', text: 'kJ（千焦）' }),
+  );
+  const carbIn = el('input', { className: 'input', type: 'number', inputmode: 'decimal', placeholder: 'g' });
+  const proteinIn = el('input', { className: 'input', type: 'number', inputmode: 'decimal', placeholder: 'g' });
+  const fatIn = el('input', { className: 'input', type: 'number', inputmode: 'decimal', placeholder: 'g' });
+  const fiberIn = el('input', { className: 'input', type: 'number', inputmode: 'decimal', placeholder: '可选 g' });
+  const sodiumIn = el('input', { className: 'input', type: 'number', inputmode: 'decimal', placeholder: '可选' });
+  const sodiumUnit = el('select', { className: 'select' },
+    el('option', { value: 'mg', text: 'mg（毫克）' }),
+    el('option', { value: 'g', text: 'g（克）' }),
+  );
+  const hint = el('div', { className: 'muted', text: '填好后自动按 1 kcal = 4.184 kJ、1 g 钠 = 1000 mg 折算。' });
+  const paintHint = () => {
+    const res = parseNutritionLabel({
+      name: nameIn.value, basis: basisSel.value, servingGrams: servingIn.value,
+      intakeGrams: intakeIn.value, energyValue: energyIn.value, energyUnit: energyUnit.value,
+      carb: carbIn.value, protein: proteinIn.value, fat: fatIn.value,
+      fiber: fiberIn.value, sodium: sodiumIn.value, sodiumUnit: sodiumUnit.value,
+    });
+    if (!res.ok) { hint.textContent = res.error; return; }
+    hint.textContent = `${res.basisSummary} → 实食 ${res.item.grams}g：${res.item.kcal} kcal` + (res.warnings.length ? ` · ⚠ ${res.warnings[0]}` : '');
+  };
+  for (const node of [nameIn, basisSel, servingIn, intakeIn, energyIn, energyUnit, carbIn, proteinIn, fatIn, fiberIn, sodiumIn, sodiumUnit]) {
+    node.addEventListener('input', paintHint);
+    node.addEventListener('change', paintHint);
   }
-  const list = el('div', { className: 'list' });
-  mealItems.forEach((item, index) => {
-    // 脏记录防御：条目不是对象就跳过渲染（索引仍对应原始数组位置，份量按钮靠它定位原条目）。
-    if (!item || typeof item !== 'object') return;
-    const itemName = typeof item.name === 'string' ? item.name.trim() : '';
-    const itemGrams = Number.isFinite(Number(item.grams)) ? String(item.grams) : '—';
-    const hint = itemUnitHint(item);
-    list.appendChild(el('div', { className: 'list__item' },
-      el('div', { className: 'list__item--main' },
-        el('div', { className: 'row' },
-          el('span', { className: 'strong', text: itemName }),
-          item.confidence ? confidencePill(item.confidence) : null,
-        ),
-        el('div', { className: 'list__item--meta', text: `${itemGrams}g${hint ? `（${hint}）` : ''} · ${fmtKcal(item.kcal)} kcal · 碳 ${fmt1(item.carb)} / 蛋 ${fmt1(item.protein)} / 脂 ${fmt1(item.fat)}${fiberMetaSuffix(item)}` }),
+  const choice = await openSheet({
+    title: '营养标签换算录入',
+    content: el('div', { className: 'col' },
+      el('label', { className: 'field' }, el('span', { className: 'field__label', text: '食物名' }), nameIn),
+      el('div', { className: 'grid-2' },
+        el('label', { className: 'field' }, el('span', { className: 'field__label', text: '标注基准' }), basisSel),
+        el('label', { className: 'field' }, el('span', { className: 'field__label', text: '每份克数' }), servingIn),
       ),
-      // 「修改」旁边给一个直删入口：删一条不该逼用户先打开整张修改面板。
-      el('div', { className: 'row item-row__edit' },
-        el('button', {
-          className: 'btn btn--ghost btn--sm', text: '修改',
-          onClick: () => editMealPortion(meal, index, reload),
-        }),
-        el('button', {
-          className: 'btn btn--ghost btn--sm btn--danger', text: '删',
-          attr: { 'aria-label': `删除 ${itemName || '这一项'}` },
-          onClick: () => removeItemFromList(meal, index, reload),
-        }),
+      el('div', { className: 'grid-2' },
+        el('label', { className: 'field' }, el('span', { className: 'field__label', text: '能量' }), energyIn),
+        el('label', { className: 'field' }, el('span', { className: 'field__label', text: '能量单位' }), energyUnit),
       ),
-    ));
+      el('div', { className: 'grid-3' },
+        el('label', { className: 'field' }, el('span', { className: 'field__label', text: '碳水(g)' }), carbIn),
+        el('label', { className: 'field' }, el('span', { className: 'field__label', text: '蛋白(g)' }), proteinIn),
+        el('label', { className: 'field' }, el('span', { className: 'field__label', text: '脂肪(g)' }), fatIn),
+      ),
+      el('div', { className: 'grid-3' },
+        el('label', { className: 'field' }, el('span', { className: 'field__label', text: '纤维(g)' }), fiberIn),
+        el('label', { className: 'field' }, el('span', { className: 'field__label', text: '钠' }), sodiumIn),
+        el('label', { className: 'field' }, el('span', { className: 'field__label', text: '钠单位' }), sodiumUnit),
+      ),
+      el('label', { className: 'field' }, el('span', { className: 'field__label', text: '实际食用克数' }), intakeIn),
+      hint,
+    ),
+    actions: [
+      { text: '加入确认清单', value: 'add', primary: true },
+      { text: '取消', value: null },
+    ],
   });
-  card.appendChild(list);
-  return card;
+  if (choice !== 'add') return;
+  const res = parseNutritionLabel({
+    name: nameIn.value, basis: basisSel.value, servingGrams: servingIn.value,
+    intakeGrams: intakeIn.value, energyValue: energyIn.value, energyUnit: energyUnit.value,
+    carb: carbIn.value, protein: proteinIn.value, fat: fatIn.value,
+    fiber: fiberIn.value, sodium: sodiumIn.value, sodiumUnit: sodiumUnit.value,
+  });
+  if (!res.ok) { toast(res.error, 'error'); return; }
+  await manualFlow(date, reload, [res.item]);
+}
+
+async function frequentFoodsFlow(date, reload) {
+  const entries = await recentFoodItems(12).catch(() => []);
+  if (!entries.length) {
+    toast('暂无常吃记录，先手动或拍照添加一餐', 'info');
+    return;
+  }
+  const picked = await openSheet({
+    title: '常吃推荐',
+    content: ({ close }) => el('div', { className: 'list' }, entries.map((entry) => {
+      const it = entry.item || {};
+      return el('button', {
+        className: 'list__item pick-item',
+        type: 'button',
+        onClick: () => close(it),
+      },
+        el('div', { className: 'list__item--main' },
+          el('div', { className: 'strong', text: entry.name }),
+          el('div', { className: 'list__item--meta', text: `上次 ${entry.lastDate} · ${it.grams}g · ${fmtKcal(it.kcal)} kcal` }),
+        ),
+        el('span', { className: 'muted', text: '选用' }),
+      );
+    })),
+    actions: [{ text: '取消', value: null }],
+  });
+  if (!picked) return;
+  await manualFlow(date, reload, [{ ...picked }]);
 }
 
 async function paint(root, date, reload, targets) {
   const today = localDateStr();
-  const [summary, settings, goals, templates, visionPrefs] = await Promise.all([
-    daySummary(date), getSettings(), getGoals(), getMealTemplates(), getVisionPrefs(),
+  const [summary, settings, goals, templates, visionPrefs, recent] = await Promise.all([
+    daySummary(date), getSettings(), getGoals(), getMealTemplates(), getVisionPrefs(), recentFoodItems(6).catch(() => []),
   ]);
 
   const hasKey = Boolean(settings && settings.apiKey && String(settings.apiKey).trim());
-  root.appendChild(el('div', { className: 'col' },
+  root.appendChild(el('div', { className: 'row row--between' },
     el('div', { className: 'h1', text: '饮食' }),
-    el('div', { className: 'muted', text: `${fmtDateCN(date)}${date === today ? '（今天）' : ''}` }),
+    date !== today ? el('button', { className: 'btn btn--ghost btn--sm', text: '回到今天', onClick: () => reload(today) }) : null,
   ));
 
   // 错峰入场的对象：本页所有卡片。条目数 > 50 时 staggerEnter 整批关掉
@@ -1878,23 +1010,15 @@ async function paint(root, date, reload, targets) {
   const cards = [];
   const mountCard = (card) => { cards.push(card); root.appendChild(card); return card; };
 
-  const nav = el('div', { className: 'card row row--between' },
-    el('button', { className: 'btn btn--ghost btn--sm', text: '‹ 前一天', onClick: async () => reload(shiftDate(date, -1)) }),
-    el('div', { className: 'row' },
-      date !== today ? el('button', { className: 'btn btn--ghost btn--sm', text: '回到今天', onClick: async () => reload(today) }) : null,
-      el('span', { className: 'strong', text: fmtDateCN(date) }),
-    ),
-    el('button', {
-      className: `btn btn--ghost btn--sm ${date >= today ? 'is-disabled' : ''}`,
-      text: '后一天 ›',
-      onClick: async () => { if (date < today) await reload(shiftDate(date, 1)); },
-    }),
-  );
-  mountCard(nav);
+  root.appendChild(el('div', { className: 'date-nav' },
+    el('button', { className: 'btn btn--ghost btn--sm', text: '‹ 前一天', onClick: () => reload(shiftDate(date, -1)) }),
+    el('span', { className: 'strong', text: fmtDateCN(date) }),
+    el('button', { className: 'btn btn--ghost btn--sm', text: '后一天 ›', disabled: date >= today,
+      onClick: () => { if (date < today) reload(shiftDate(date, 1)); } }),
+  ));
 
   // 日期条下方：常吃套餐。没有套餐且当天不足 2 餐时整块不渲染，不留空白。
   const templateCard = renderTemplateCard(templates, date, reload, groupDayMeals(summary.meals).length);
-  if (templateCard) mountCard(templateCard);
 
   // 相机/相册各一个 label 包 input：label 点击即原生打开选择器，没有额外的用户手势损耗。
   const cameraInput = el('input', { className: 'hidden-file', type: 'file', accept: 'image/*', attr: { capture: 'environment' } });
@@ -1911,8 +1035,13 @@ async function paint(root, date, reload, targets) {
     event.preventDefault();
     offerApiKeyHelp(date, reload);
   };
-  const cameraLabel = el('label', { className: 'btn btn--primary btn--block' }, cameraInput, '拍照识别');
+  const cameraLabel = el('label', { className: `btn ${hasKey ? 'btn--primary' : 'btn--ghost'} btn--block` }, cameraInput, '拍照识别');
   const albumLabel = el('label', { className: 'btn btn--ghost btn--block' }, albumInput, '从相册选择');
+  const manualBtn = el('button', {
+    className: `btn ${hasKey ? 'btn--ghost' : 'btn--primary'} btn--block`,
+    text: '手动添加',
+    onClick: () => manualFlow(date, reload),
+  });
   cameraLabel.addEventListener('click', guardKey);
   albumLabel.addEventListener('click', guardKey);
 
@@ -1934,25 +1063,55 @@ async function paint(root, date, reload, targets) {
       },
     }),
   ) : null;
-  const actionCard = el('div', { className: 'card col' },
-    el('div', { className: 'card__head', style: { marginBottom: '0' } },
-      el('div', { className: 'card__title', text: '记录一餐' }),
-      el('div', { className: `pill ${hasKey ? 'pill--ok' : 'pill--warn'}`, text: hasKey ? 'AI 已就绪' : '未配置 Key' }),
+  const setupVisionBtn = !hasKey ? el('button', {
+    className: 'btn btn--ghost btn--sm',
+    text: '配置识别',
+    onClick: () => go(visionSettingsHash(date)),
+  }) : null;
+  const search = el('button', {
+    type: 'button', className: 'food-search', attr: { 'aria-label': '搜索食物' },
+    onClick: () => manualFlow(date, reload, null, true),
+  }, el('span', { className: 'search-icon', attr: { 'aria-hidden': 'true' } }), '搜索食物，如大饼、鸡蛋');
+  const actionCard = el('div', { className: 'card col food-actions' },
+    search,
+    el('div', { className: 'food-action-grid' },
+      hasKey ? cameraLabel : manualBtn,
+      hasKey ? manualBtn : cameraLabel,
     ),
     refHintNode,
-    cameraLabel,
-    albumLabel,
-    el('button', { className: 'btn btn--ghost btn--block', text: '手动添加', onClick: () => manualFlow(date, reload) }),
+    recent?.length ? el('div', { className: 'col' },
+      el('div', { className: 'muted', text: '最近吃过 · 按上次份量添加' }),
+      el('div', { className: 'recent-scroll' }, recent.map(({ item, name }) =>
+        el('button', { className: 'recent-pick', type: 'button', onClick: () => manualFlow(date, reload, item) },
+          el('span', { className: 'strong', text: name }),
+          el('span', { className: 'muted', text: `${item.aiEstimated ? 'AI 估算 · ' : ''}${fmtKcal(item.grams)} g · ${fmtKcal(item.kcal)} kcal` }),
+        ))),
+    ) : null,
+    el('details', { className: 'food-more' },
+      el('summary', { text: templateCard ? '更多记录方式与套餐' : '更多记录方式' }),
+      el('div', { className: 'food-quick-grid' },
+      albumLabel, setupVisionBtn ? el('div', { className: 'row' }, setupVisionBtn, el('span', { className: 'muted', text: '未配置 Key' })) : null,
+      el('button', { className: 'btn btn--ghost btn--sm', type: 'button', text: '复制昨日餐次', onClick: () => { copyYesterdayFlow(date, reload); } }),
+      el('button', { className: 'btn btn--ghost btn--sm', type: 'button', text: '常吃推荐', onClick: () => { frequentFoodsFlow(date, reload); } }),
+      el('button', { className: 'btn btn--ghost btn--sm', type: 'button', text: '文字快录', onClick: () => { quickTextFlow(date, reload); } }),
+      el('button', { className: 'btn btn--ghost btn--sm', type: 'button', text: '营养标签', onClick: () => { nutritionLabelFlow(date, reload); } }),
+      ),
+      templateCard,
+    ),
   );
   mountCard(actionCard);
 
   const meals = Array.isArray(summary.meals) ? summary.meals : [];
   if (!meals.length) {
     mountCard(el('div', { className: 'card' },
-      emptyState('这一天还没有饮食记录', '拍照识别第一餐', () => {
-        if (hasKey) cameraInput.click();
-        else offerApiKeyHelp(date, reload);
-      }),
+      emptyState(
+        '这一天还没有饮食记录',
+        hasKey ? '拍照识别第一餐' : '手动添加第一餐',
+        () => {
+          if (hasKey) cameraInput.click();
+          else manualFlow(date, reload);
+        },
+      ),
     ));
   } else {
     for (const slot of SLOTS) {
@@ -1976,13 +1135,23 @@ async function paint(root, date, reload, targets) {
     for (const item of (Array.isArray(dayMeal.items) ? dayMeal.items : [])) dayItems.push(item);
   }
   const fiberText = fiberSummaryText(fiberTotals(dayItems));
+  const cal = calorieComparison({
+    intakeKcal: intake.kcal,
+    burnedKcal: summary.burned,
+    calorieTarget: Math.max(1, Number(goals.calorieTarget) || 1),
+  });
+  const ratioText = !meals.length && cal.intake === 0
+    ? '暂无记录 · 目标的 0%'
+    : (cal.isIntakeOver
+      ? `总摄入已超出 ${fmtKcal(cal.overIntake)} kcal（目标的 ${cal.intakePct}%）`
+      : `目标的 ${cal.intakePct}%（还差 ${fmtKcal(cal.remainingIntake)} kcal）`);
   // 总摄入：文字由 countUp 同步写成终值（滚动只是视觉层）；动效关闭时就是 fmtKcal 的结果。
-  const totalIntakeNode = el('span', { className: 'stat__value', text: fmtKcal(intake.kcal) });
-  countUp(totalIntakeNode, 0, intake.kcal, fmtKcal);
+  const totalIntakeNode = el('span', { className: 'stat__value', text: fmtKcal(cal.intake) });
+  countUp(totalIntakeNode, 0, cal.intake, fmtKcal);
   mountCard(el('div', { className: 'card col' },
     el('div', { className: 'card__head', style: { marginBottom: '0' } },
       el('div', { className: 'card__title', text: '当日合计' }),
-      el('div', { className: 'muted', text: `运动消耗 ${fmtKcal(summary.burned)} kcal` }),
+      el('div', { className: 'muted', text: `运动消耗 ${fmtKcal(cal.burned)} kcal` }),
     ),
     el('div', { className: 'row row--between' },
       el('div', { className: 'stat' },
@@ -2000,8 +1169,9 @@ async function paint(root, date, reload, targets) {
         fiberText ? el('div', { className: 'strong', text: fiberText }) : null,
       ),
     ),
-    bar({ value: intake.kcal, max: Math.max(1, Number(goals.calorieTarget) || 1), color: 'var(--brand)' }),
-    el('div', { className: 'muted', text: `目标的 ${Math.round((intake.kcal / Math.max(1, Number(goals.calorieTarget) || 1)) * 100)}%` }),
+    bar({ value: cal.intake, max: cal.target, color: cal.isIntakeOver ? 'var(--warn)' : 'var(--brand)' }),
+    el('div', { className: `muted${cal.isIntakeOver ? ' trend-up' : ''}`, text: ratioText }),
+    el('div', { className: 'muted', text: '口径：总摄入不含运动消耗；今日页按「净摄入 = 总摄入 − 运动消耗」统计。' }),
   ));
 
   // 卡片错峰入场：> 50 张（极端库）时整批关掉，避免 500 个 animation-delay 一起排队。
@@ -2014,7 +1184,10 @@ async function paint(root, date, reload, targets) {
  * content: ({ close }) => … 这类非 async 回调里绝不能出现 await（整页语法错误）。
  */
 export async function render(root, options = {}) {
-  let date = localDateStr();
+  const params = (typeof window !== 'undefined' && window.HMS && typeof window.HMS.getRouteParams === 'function')
+    ? window.HMS.getRouteParams()
+    : {};
+  let date = validDateStr(params.date) ? params.date : localDateStr();
   let seq = 0;
   const injected = options && 'targets' in options ? options.targets : undefined;
   const reload = async (nextDate) => {
@@ -2034,4 +1207,19 @@ export async function render(root, options = {}) {
     armPageMotion(root);
   };
   await reload();
+  // 若从设置页返回且存有未保存草稿，自动恢复编辑弹层不丢草稿。
+  const account = await currentAccount().catch(() => null);
+  const stashed = takeFoodDraft({ accountId: account?.id, date });
+  if (stashed && stashed.items.length) {
+    if (!stashed.source || stashed.source === 'manual') {
+      manualFlow(date, reload, stashed.items, false, stashed.slot).catch(e => toast(e.message, 'error'));
+      return;
+    }
+    openDraftSheet(stashed.items, {
+      date: stashed.date,
+      source: stashed.source || 'manual',
+      slot: stashed.slot,
+      onTemplateSaved: reload,
+    }).then((action) => { if (action === 'saved') reload(); }).catch(() => {});
+  }
 }

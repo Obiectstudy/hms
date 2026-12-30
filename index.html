@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>HMS 家庭健康</title>
-<meta name="description" content="家庭健康管理：体重、饮食、运动、饮水记录与营养分析。数据只保存在本机。">
+<meta name="description" content="家庭健康管理：体重、饮食、运动、饮水记录与营养分析。默认保存在本机，可选云同步与主动拍照识别。">
 <meta name="theme-color" content="#0FA37F">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
@@ -15,6 +15,8 @@
 <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
 <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png">
 <link rel="stylesheet" href="./styles.css">
+<link rel="stylesheet" href="./components.css">
+<link rel="stylesheet" href="./pages.css">
 </head>
 <body>
 <div id="banner" class="banner" hidden></div>
@@ -46,17 +48,11 @@
       </svg>
       <span>饮食</span>
     </a>
-    <a class="tab" href="#/exercise" data-route="exercise">
-      <svg viewBox="0 0 24 24" aria-hidden="true">
-        <path d="M3 12.5h3.6l2.2-5.4 3.3 10 2.1-4.6H21"></path>
-      </svg>
-      <span>运动</span>
-    </a>
-    <a class="tab" href="#/gym" data-route="gym">
+    <a class="tab" href="#/training" data-route="training">
       <svg viewBox="0 0 24 24" aria-hidden="true">
         <path d="M4.2 9.4v5.2M7.4 6.8v10.4M16.6 6.8v10.4M19.8 9.4v5.2M7.4 12h9.2"></path>
       </svg>
-      <span>健身</span>
+      <span>训练</span>
     </a>
     <a class="tab" href="#/water" data-route="water">
       <svg viewBox="0 0 24 24" aria-hidden="true">

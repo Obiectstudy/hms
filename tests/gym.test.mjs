@@ -4,6 +4,8 @@
  * 与 js/foods.js 的对照断言放在 searchExercises 一节，用来钉住「照搬 searchFoods 契约」这件事。
  */
 import { searchFoods, findFood } from '../js/foods.js';
+import { getDemo, poseAt, phaseAt, cameraSamples } from '../js/gym-poses.js';
+import { camera } from '../js/gym-scene.js';
 
 const gym = await import('../js/gym.js');
 const {
@@ -52,6 +54,48 @@ async function run() {
     if (!ok) missing.push(e && e.id ? e.id : '(无名动作)');
   }
   check('每个动作 12 个字段齐全且类型正确', missing.length === 0, missing.slice(0, 6).join(', '));
+
+  // 演示映射、无缝循环，以及供两个固定镜头使用的三维坐标。
+  const demoIds = ids(EXERCISES);
+  check('动作库的每个动作都可独立打开演示', demoIds.length >= 57 && demoIds.every(getDemo));
+  const fingerprints = new Set();
+  check('未知动作不使用其他动作的演示', !getDemo('unknown') && !getDemo('toString'));
+  for (const id of demoIds) {
+    const demo = getDemo(id);
+    if (!demo) continue;
+    const cycle = Array.from({ length: 33 }, (_, i) => poseAt(demo, i / 32));
+    const first = JSON.stringify(cycle[0]);
+    check(id + ' 首尾姿势一致且中途有动作', first === JSON.stringify(cycle[32])
+      && [8,16,24].some(i => first !== JSON.stringify(cycle[i])));
+    fingerprints.add(JSON.stringify(cycle[8]));
+    check(id + ' 阶段标签覆盖全周期', demo.duration > 0 && (!demo.stops ||
+      (demo.stops.length === demo.phases.length && demo.stops[0] === 0)) &&
+      demo.phases.every((label,i) => label && phaseAt(demo,demo.stops?.[i] ?? i/demo.phases.length) === label)
+      && phaseAt(demo,1) === demo.phases.at(-1));
+    check(id + ' 每帧部件数一致且无无效坐标', cycle.every(parts =>
+      parts.length === cycle[0].length && parts.every(({ at,x,y,z }) =>
+        [at,x,y,z].every(axis => axis.length === 3 && axis.every(Number.isFinite)))));
+    check(id + ' 肢体长度稳定、身体不穿过地面', cycle.every(parts => parts.every(part => {
+      if (part.mesh === 'limb') {
+        const len = 2*Math.hypot(...part.y);
+        return Math.min(Math.abs(len-30.5),Math.abs(len-43.5)) < .1;
+      }
+      return part.mesh !== 'round' || part.color === 'shadow' ||
+        part.at[1] - Math.hypot(part.x[1],part.y[1],part.z[1]) > -1.2;
+    })));
+    const samples = cameraSamples(demo);
+    check(id + ' 两个镜头都能容纳完整周期', demo.views.length === 2 &&
+      demo.views[0][0] !== demo.views[1][0] && demo.views.every(view => {
+        const aspect = demo.wide ? 12/7 : 4/3;
+        const { frame } = camera(samples,...view,aspect);
+        const bounds = camera(cycle,...view,aspect).frame;
+        return [0,1].every(i => frame[i+2]>0 &&
+          (Math.abs(frame[i]-bounds[i])+1/bounds[i+2]/1.13)*frame[i+2] <= 1);
+      }));
+  }
+  check('没有用同一套演示占位',fingerprints.size === demoIds.length);
+  check('波比跳区分后跳、支撑、收腿和落地', [.24,.4,.5,.92].map(p =>
+    phaseAt(getDemo('burpee'),p)).join('/') === '后跳/支撑/收腿/落地');
 
   check('group 全部落在枚举内',
     EXERCISES.every((e) => EXERCISE_GROUPS.includes(e.group)),

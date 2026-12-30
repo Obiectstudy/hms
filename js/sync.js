@@ -88,6 +88,64 @@ export function checksum(value) {
  */
 export const SYNC_EXCLUDED_SETTINGS = ['apiKey'];
 
+/** 导出/同步/恢复时一律剔除（或忽略）的敏感凭据键名（小写精确匹配，避免误伤营养字段）。 */
+const SENSITIVE_KEY_NAMES = new Set([
+  'apikey',
+  'api_key',
+  'token',
+  'accesstoken',
+  'refreshtoken',
+  'idtoken',
+  'auth',
+  'authorization',
+  'password',
+  'passwd',
+  'secret',
+  'clientsecret',
+  'recoverycode',
+  'pendingrecoverycode',
+  'cloudauth',
+  'privatekey',
+  'sessiontoken',
+]);
+
+/** 判断键名是否属于本地凭据 / 敏感字段（绝不进入普通导出或同步载荷）。 */
+export function isSensitiveKey(key) {
+  return typeof key === 'string' && SENSITIVE_KEY_NAMES.has(key.trim().toLowerCase());
+}
+
+function dropSensitiveKeysDeep(obj, seen = new Set()) {
+  if (!isDataObject(obj) || seen.has(obj)) return;
+  seen.add(obj);
+  for (const key of Object.keys(obj)) {
+    if (isSensitiveKey(key)) {
+      delete obj[key];
+      continue;
+    }
+    const val = obj[key];
+    if (isDataObject(val)) dropSensitiveKeysDeep(val, seen);
+    else if (Array.isArray(val)) {
+      for (const item of val) if (isDataObject(item)) dropSensitiveKeysDeep(item, seen);
+    }
+  }
+}
+
+/**
+ * 普通 JSON 导出与同步共用的脱敏副本：
+ * 深拷贝后移除所有 settings / meta / conflictBackup 中命中的敏感凭据字段，保留全部业务数据。
+ */
+export function stripExportSecrets(payload) {
+  const out = deepCopy(payload);
+  if (!isDataObject(out)) return {};
+  dropExcludedKeys(out.settings);
+  dropSensitiveKeysDeep(out.settings);
+  if (isDataObject(out.meta)) {
+    dropExcludedKeys(out.meta.settings);
+    dropSensitiveKeysDeep(out.meta);
+  }
+  return out;
+}
+
 /** 深拷贝：优先用环境的克隆能力，拿不到（老浏览器 / 含函数的数据体）时退回逐键克隆。 */
 function deepCopy(value) {
   if (!value || typeof value !== 'object') return value;
@@ -167,6 +225,17 @@ export function mergeRemoteIntoLocal({ remote, local } = {}) {
     for (const key of SYNC_EXCLUDED_SETTINGS) {
       if (isDataObject(localSettings) && key in localSettings) remoteSettings[key] = deepCopy(localSettings[key]);
       else delete remoteSettings[key];
+    }
+    // 忽略远端/旧备份里的其他敏感凭据字段，仅保留本机已有凭据。
+    for (const key of Object.keys(remoteSettings)) {
+      if (isSensitiveKey(key) && !SYNC_EXCLUDED_SETTINGS.includes(key)) delete remoteSettings[key];
+    }
+    if (isDataObject(localSettings)) {
+      for (const key of Object.keys(localSettings)) {
+        if (isSensitiveKey(key) && !SYNC_EXCLUDED_SETTINGS.includes(key)) {
+          remoteSettings[key] = deepCopy(localSettings[key]);
+        }
+      }
     }
   }
   return base;
@@ -581,6 +650,18 @@ export async function encodePayloadForUpload({ payload, token, baseRev, compress
   };
 }
 
+/** E01：量化当前快照编码后的字节规模与预警等级（ok / warn >=70% / critical >=90% / over >100%）。 */
+export async function measureSnapshotCapacity({ payload, token = 'x'.repeat(64), baseRev = 1, compressor, limitBytes, compressMinBytes } = {}) {
+  const encoded = await encodePayloadForUpload({ payload, token, baseRev, compressor, limitBytes, compressMinBytes });
+  const limit = encoded.limitBytes || PUSH_BODY_LIMIT_BYTES;
+  const ratio = limit > 0 ? encoded.bytes / limit : 0;
+  let level = 'ok';
+  if (encoded.overLimit || ratio > 1) level = 'over';
+  else if (ratio >= 0.9) level = 'critical';
+  else if (ratio >= 0.7) level = 'warn';
+  return { ...encoded, ratio: Number(ratio.toFixed(4)), pct: Math.round(ratio * 100), level };
+}
+
 /**
  * 云端载荷解码：有 __gz 标记才解压；没有就原样返回（向后兼容 —— 老快照是普通 JSON）。
  * 解压失败一律 ok:false + 中文原因：绝不把认不出的东西当数据写进本机。
@@ -628,7 +709,7 @@ export async function decodePayloadFromCloud(payload, options) {
 export const CONFLICT_BACKUP_KEY = 'conflictBackup';
 
 /** 每次同步都会变、但内容上不该算「本机改动」的 meta 键；规则必须与 store.getSyncPayload 一致。 */
-export const SYNC_VOLATILE_META_KEYS = ['syncState', 'lastExportedAt'];
+export const SYNC_VOLATILE_META_KEYS = ['syncState', 'lastExportedAt', 'waterHistory', 'activeRestTimer'];
 
 /**
  * 把 db.dumpAll() 的输出折成与 store.getSyncPayload() 完全同形的数据体，并给出校验和。
@@ -641,7 +722,7 @@ export function syncDigestOf(dump) {
   const meta = { ...(src.meta && typeof src.meta === 'object' ? src.meta : {}) };
   for (const key of SYNC_VOLATILE_META_KEYS) delete meta[key];
   // 剥密钥的时机在算校验和之前：锚点记的是「云端收到的那份」的指纹，密钥变了不算本机数据改动
-  const payload = stripSyncSecrets({ app: 'hms', ...src, meta });
+  const payload = stripExportSecrets(stripSyncSecrets({ app: 'hms', ...src, meta }));
   delete payload.exportedAt;
   return { payload, checksum: checksum(payload) };
 }
@@ -681,7 +762,14 @@ function safeRev(value) {
  * @param {number} [options.limitBytes] 请求体安全阈值，默认 PUSH_BODY_LIMIT_BYTES
  * @param {number} [options.compressMinBytes] 触发压缩的最小载荷，默认 PUSH_COMPRESS_MIN_BYTES
  */
-export async function runSyncOnce({
+export async function runSyncOnce(options = {}) {
+  const finish = options.storage?.beginSync?.();
+  const result = await syncSnapshot(options);
+  finish?.(result);
+  return result;
+}
+
+async function syncSnapshot({
   accountId, transport, token, now, storage, compressor, limitBytes, compressMinBytes,
 } = {}) {
   const clock = typeof now === 'function' ? now : () => Date.now();

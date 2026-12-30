@@ -1,7 +1,10 @@
 // 今日总览（SPEC §7「今日」）。只读聚合；写入口都在各自的专页（饮水 / 运动 / 饮食），今日页不再做快捷写入。
 import { el, ring, bar, toast, emptyState, fmtKcal, fmtDateCN, fmt1, armPageMotion, staggerEnter, countUp } from '../js/ui.js';
-import { localDateStr, targetMacros, weightStats, round1, kgToUnit, weightUnitLabel } from '../js/nutrition.js';
-import { daySummary, getGoals, recentWeights, getSettings, exportStatus } from '../js/store.js';
+import { localDateStr, daysAgo, targetMacros, weightStats, round1, kgToUnit, weightUnitLabel } from '../js/nutrition.js';
+import { calorieComparison } from '../js/pure.js';
+import { daySummary, rangeSummary, getGoals, recentWeights, getSettings, exportStatus, currentAccount, getSyncState, DEFAULT_HOME_ORDER } from '../js/store.js';
+import { syncLabelOf, getDbName, observeSync } from '../js/db.js';
+import { isCloudConfigured, readCloudAuth } from '../js/cloud-config.js';
 // currentDailyTargets 走命名空间导入：命名导入缺导出会在模块链接期直接抛 SyntaxError（整页连同套件一起崩），
 // 而这条接口由并行的实现方交付 —— 中间态必须能降级。与 views/food.js 里 foodsLib.foodUnits 同一套防御。
 import * as storeApi from '../js/store.js';
@@ -10,6 +13,7 @@ import { exportBackupJSON } from './settings.js';
 
 // 提醒阈值：从未备份，或上次备份已满 7 天。
 const BACKUP_REMIND_DAYS = 7;
+let stopObserving;
 const go = (hash) => window.HMS.navigate(hash);
 
 /** 「还没有备份过」/「已 N 天没备份」。 */
@@ -226,7 +230,7 @@ function backupBar(status) {
   const bar = el('div', { className: 'backup-bar', attr: { role: 'status' } },
     el('div', { className: 'backup-bar__text' },
       el('span', { className: 'backup-bar__icon', text: '!', attr: { 'aria-hidden': 'true' } }),
-      el('span', { text: `${backupReminderText(status)}，导出 JSON 备份一下` }),
+      el('span', { text: `${backupReminderText(status)}，建议导出备份` }),
     ),
     el('div', { className: 'backup-bar__actions' }, exportBtn, closeBtn),
   );
@@ -332,19 +336,47 @@ function sodiumRow(items, targets) {
  * 宏量营养素卡：碳水 / 蛋白质 / 脂肪 / 钠（并列，同一套进度条）+ 膳食纤维（只报摄取量）。
  * 「每日目标」卡只管目标口径与推算依据，不再重复画钠的进度 —— 同屏两处同一个读数只会互相打架。
  */
+/**
+ * 营养与目标合并卡（B03）：避免重复展示两张「目标」卡，保留碳水/蛋白质/脂肪/钠（上限语义）/纤维（下限语义），
+ * 并用可展开的 <details> 收纳计算依据与各项目标克数。
+ */
 function macroCard(intake, dayItems, targets, goals) {
   const grams = targetMacroGrams(targets, goals);
   const t = normalizeDailyTargets(targets);
-  return el('div', { className: 'card col card--span2' },
+  const card = el('div', { className: 'card col card--span2', attr: { 'data-card-id': 'macros' } },
     el('div', { className: 'card__head', style: { marginBottom: '0' } },
-      el('div', { className: 'card__title', text: '宏量营养素' }),
+      el('div', { className: 'card__title', text: '宏量营养素与目标' }),
+      t ? el('span', { className: 'muted', text: `目标 ${numText(t.calorieTarget)} kcal` }) : null,
     ),
     macroRow({ label: '碳水', value: intake.carb, target: grams.carb, color: 'var(--carb)' }),
     macroRow({ label: '蛋白质', value: intake.protein, target: grams.protein, color: 'var(--protein)' }),
     macroRow({ label: '脂肪', value: intake.fat, target: grams.fat, color: 'var(--fat)' }),
-    sodiumRow(dayItems, t),
-    fiberRow(dayItems),
   );
+  if (t) {
+    const basis = basisText(t.basis);
+    const details = el('details', { className: 'details' },
+      el('summary', { className: 'muted', text: basis ? `计算依据 · ${basis}` : '查看计算依据与每日目标' }),
+      el('div', { className: 'col', style: { paddingTop: '8px', gap: '4px' } },
+        dailyTargetRows(t).map((row) => el('div', { className: 'row row--between target-row' },
+          el('span', { className: 'label', text: row.label }),
+          el('span', { className: 'strong', text: row.text }),
+        )),
+        basis ? el('div', { className: 'muted', text: `依据：${basis}（《中国居民膳食指南(2022)》口径）` }) : null,
+      ),
+    );
+    card.appendChild(details);
+  } else {
+    card.appendChild(el('div', { className: 'muted', text: '目标数据暂不可用' }));
+  }
+  card.appendChild(el('details', { className: 'nutrition-more' },
+    el('summary', { text: '钠与膳食纤维' }),
+    sodiumRow(dayItems, t),
+    t ? progressRow({
+      label: '膳食纤维', totals: nutrientTotals(dayItems, 'fiber'), targets: t.fiber && t.fiber.g,
+      unit: ' g', kind: 'floor', color: 'var(--brand-2)',
+    }) : fiberRow(dayItems),
+  ));
+  return card;
 }
 
 /**
@@ -363,6 +395,57 @@ function statBlock(label, value, unit, motion) {
   );
 }
 
+function greetingOf(hour = new Date().getHours()) {
+  if (hour < 6) return '夜深了';
+  if (hour < 11) return '早上好';
+  if (hour < 14) return '中午好';
+  if (hour < 18) return '下午好';
+  return '晚上好';
+}
+
+function buildTrendCard(rows, calorieTarget) {
+  const dates = [];
+  for (let i = 6; i >= 0; i -= 1) dates.push(daysAgo(i));
+  const byDate = new Map((Array.isArray(rows) ? rows : []).map((r) => [r.date, r]));
+  const maxVal = Math.max(
+    calorieTarget,
+    ...dates.map((d) => Number(byDate.get(d)?.kcal) || 0),
+    1,
+  );
+  let recordedDays = 0;
+  const cols = dates.map((d) => {
+    const rec = byDate.get(d);
+    const hasRecord = Boolean(rec && (rec.kcal > 0 || rec.burned > 0 || rec.water > 0 || rec.weightKg != null));
+    if (rec && rec.kcal > 0) recordedDays += 1;
+    const kcal = rec ? Number(rec.kcal) || 0 : 0;
+    const hPct = kcal > 0 ? Math.max(8, Math.min(100, Math.round((kcal / maxVal) * 100))) : 0;
+    const isOver = kcal > calorieTarget;
+    const dayLabel = d.slice(8);
+    return el('div', {
+      className: 'dash-trend-col',
+      attr: { title: hasRecord ? `${d}：摄入 ${Math.round(kcal)} kcal` : `${d}：暂无记录` },
+    },
+      el('div', {
+        className: `dash-trend-bar${kcal <= 0 ? ' dash-trend-bar--empty' : ''}${isOver ? ' dash-trend-bar--over' : ''}`,
+        style: kcal > 0 ? { height: `${hPct}%` } : null,
+      }),
+      el('span', { className: 'dash-trend-day', text: dayLabel }),
+    );
+  });
+  return el('div', { className: 'card col card--span2', attr: { 'data-card-id': 'trend' } },
+    el('div', { className: 'card__head', style: { marginBottom: '0' } },
+      el('div', { className: 'card__title', text: '近 7 日趋势' }),
+      el('button', {
+        className: 'btn btn--ghost btn--sm',
+        text: '周报 ›',
+        onClick: () => go('#/reports'),
+      }),
+    ),
+    el('div', { className: 'dash-trend-bars', attr: { role: 'img', 'aria-label': `近 7 日饮食热量柱状图，有效记录 ${recordedDays} 天` } }, cols),
+    el('div', { className: 'muted', text: `近 7 天有效饮食记录 ${recordedDays}/7 天（灰点表示无记录，非零摄入）` }),
+  );
+}
+
 /**
  * targets 只用于测试注入（钉住「读数全部来自 currentDailyTargets()」这条契约）；
  * 生产路径不传，走 store.currentDailyTargets()。
@@ -372,113 +455,206 @@ export async function render(root, options = {}) {
   if (root && root.classList && typeof root.classList.add === 'function') root.classList.add('dash-grid');
   const date = localDateStr();
   const injected = options && 'targets' in options ? options.targets : undefined;
-  const [summary, goals, weights, settings, exportState, targets] = await Promise.all([
+  const owner = getDbName();
+  const [summary, goals, weights, settings, targets, account, syncState, profile] = await Promise.all([
     daySummary(date),
     getGoals(),
     recentWeights(30),
     getSettings(),
-    exportStatus(),
-    // 目标只读 + 失败降级：取不到就画一句说明，不让异常冒到渲染外面（今日页其余部分照常）。
     injected !== undefined ? Promise.resolve(injected) : dailyTargetsOrNull(),
+    currentAccount().catch(() => null),
+    getSyncState().catch(() => null),
+    typeof storeApi.getProfile === 'function' ? storeApi.getProfile().catch(() => null) : Promise.resolve(null),
   ]);
-  // 体重只按「设置里的单位」显示；库里始终是 kg，差值同样要换算（0.1kg = 0.2斤）。
   const weightUnit = settings && settings.weightUnit === 'jin' ? 'jin' : 'kg';
   const weightLabel = weightUnitLabel(weightUnit);
   const showWeight = (kg) => kgToUnit(kg, weightUnit);
 
   const intake = summary.intake || { kcal: 0, carb: 0, protein: 0, fat: 0 };
-  // 当日纤维：把所有餐次的条目摊平交给 fiberRow（它自己数缺数据的条数）。
   const dayItems = [];
   for (const meal of (Array.isArray(summary.meals) ? summary.meals : [])) {
     for (const item of (Array.isArray(meal.items) ? meal.items : [])) dayItems.push(item);
   }
   const burned = Number(summary.burned) || 0;
-  const net = Number.isFinite(summary.netKcal) ? summary.netKcal : intake.kcal - burned;
+  const waterMl = Number(summary.water) || 0;
+  const waterTarget = Number(goals.waterMl) || 2000;
   const calorieTarget = Number(goals.calorieTarget) || 1;
+  const exerciseCount = Array.isArray(summary.exercises) ? summary.exercises.length : 0;
 
-  root.appendChild(el('div', { className: 'row row--between dash-head' },
-    el('div', { className: 'col' },
-      el('div', { className: 'h1', text: fmtDateCN(date) }),
-      el('div', { className: 'muted', text: '今日总览' }),
-    ),
-    el('button', {
-      className: 'btn btn--ghost icon-btn',
-      text: '⚙',
-      attr: { 'aria-label': '设置', title: '设置' },
-      onClick: () => go('#/settings'),
-    }),
-  ));
-
-  // 顶部提醒条：数据在、且该备份了才出现。
-  if (needsBackupReminder(exportState)) root.appendChild(backupBar(exportState));
-
-  // 应用更新提示条（仅 APK 内置 HmsBridge 时出现）：按需加载这段逻辑，
-  // PWA 里 initUpdateBanner 直接返回 null，不请求也不渲染。
-  // 桥的回复是异步的，所以回调里插到根节点最前面（今日页顶部，与备份提醒条各占一行）。
-  // 更新提示只是附加能力：加载失败不能把今日页拖进错误卡片。
-  try {
-    const { initUpdateBanner } = await import('../js/update.js');
-    initUpdateBanner({
-      mount: (node) => { root.insertBefore(node, root.firstChild); },
+  const nickname = (profile && profile.nickname) || (account && account.name) || '我';
+  const avatarText = String(nickname).trim().slice(0, 1) || '我';
+  const cloudAuth = isCloudConfigured() && account && account.id ? readCloudAuth(account.id) : null;
+  const loggedIn = Boolean(cloudAuth && cloudAuth.token);
+  const syncButton = el('button', { type: 'button', onClick: () => go('#/account') });
+  const showStatus = state => {
+    const label = syncLabelOf(loggedIn, state);
+    const tone = label === '已同步' ? 'ok' : 'warn';
+    syncButton.className = 'dash-sync-pill' + (loggedIn ? ' dash-sync-pill--' + tone : '');
+    syncButton.textContent = label;
+    syncButton.setAttribute('aria-label', `同步状态：${label}，点击管理账号与同步`);
+  };
+  showStatus(syncState);
+  stopObserving?.();
+  if (loggedIn) {
+    const unsubscribe = observeSync(async (name, result) => {
+      if (!root.isConnected) return unsubscribe();
+      if (owner !== name || getDbName() !== owner) return;
+      if (result.ok && ['pull', 'conflict-pull'].includes(result.action)) return window.HMS.refresh();
+      showStatus(await getSyncState());
     });
-  } catch (error) {
-    if (typeof console !== 'undefined') console.warn('[HMS] 更新提示不可用：', error);
+    stopObserving = unsubscribe;
   }
 
-  // 卡片错峰入场的对象：本页所有顶层卡片，最后一次性交给 staggerEnter（>50 张自动关）。
-  const cards = [];
-  const mountCard = (card) => { cards.push(card); root.appendChild(card); };
-
-  const remaining = Math.max(0, calorieTarget - net);
-  mountCard(el('div', { className: 'card card--span2' },
-    el('div', { className: 'card__head' },
-      el('div', { className: 'card__title', text: '热量' }),
-      el('div', { className: 'pill', text: `目标 ${fmtKcal(calorieTarget)} kcal` }),
+  root.appendChild(el('div', { className: 'dash-head dash-hero-head' },
+    el('div', { className: 'dash-hero-head__left' },
+      el('div', { className: 'h1', text: `${greetingOf()}，${nickname}` }),
+      el('div', { className: 'muted' }, fmtDateCN(date), el('span', { className: 'dash-heading-note', text: ' · 今日总览' })),
     ),
-    el('div', { className: 'ring-wrap' }, ring({ value: net, max: calorieTarget, label: '净热量', unit: 'kcal', color: 'var(--brand)' })),
-    el('div', { className: 'grid-3' },
-      statBlock('摄入', fmtKcal(intake.kcal), 'kcal', { from: 0, to: intake.kcal }),
-      statBlock('运动消耗', fmtKcal(burned), 'kcal', { from: 0, to: burned }),
-      statBlock('剩余可吃', fmtKcal(remaining), 'kcal', { from: 0, to: remaining }),
+    el('div', { className: 'dash-hero-head__right' },
+      el('button', { className: 'report-link', type: 'button', text: '周报', onClick: () => go('#/reports') }),
+      syncButton,
+      el('button', {
+        className: 'dash-avatar',
+        type: 'button',
+        text: avatarText,
+        attr: { 'aria-label': '设置', title: '设置' },
+        onClick: () => go('#/settings'),
+      }),
     ),
   ));
 
-  // 碳水 / 蛋白质 / 脂肪 / 钠 并列在同一张卡里（用户决策：钠就是宏量营养素之一，带进度）。
-  mountCard(macroCard(intake, dayItems, targets, goals));
+  // 构建各卡片，并按账号偏好（homeLayout，D04）控制显隐与排序。
+  const cal = calorieComparison({ intakeKcal: intake.kcal, burnedKcal: burned, calorieTarget });
+  const ringLabel = cal.isNetOver ? `净摄入（超 ${fmtKcal(cal.overNet)}）` : `净摄入（约 ${cal.netPct}%）`;
+  const balanceBlock = cal.isNetOver
+    ? el('div', { className: 'stat' },
+      el('div', { className: 'stat__line' },
+        el('span', { className: 'stat__value trend-up', text: fmtKcal(cal.overNet) }),
+        el('span', { className: 'stat__unit', text: 'kcal' }),
+      ),
+      el('div', { className: 'stat__label trend-up', text: '超出' }),
+    )
+    : statBlock('剩余', fmtKcal(cal.remaining), 'kcal', { from: 0, to: cal.remaining });
+  const formulaNote = cal.intake === 0 && cal.burned === 0
+    ? `净摄入 = 总摄入 − 运动消耗（今日暂无记录，目标 ${fmtKcal(cal.target)} kcal）`
+    : `净摄入 = 总摄入 − 运动消耗 = ${fmtKcal(cal.intake)} − ${fmtKcal(cal.burned)} = ${fmtKcal(cal.net)} kcal（约 ${cal.netPct}%${cal.isNetOver ? `，超出 ${fmtKcal(cal.overNet)} kcal` : ''}）`;
 
-  // 每日目标（比例 + 克数 + 纤维进度 + 推算依据）：口径与克数一律取自 currentDailyTargets()，
-  // 这里不重算 BM / TDEE，也不再存第二套目标。钠的进度在上一张宏量营养素卡里，不在本卡重复。
-  mountCard(targetCard(targets, dayItems));
-
-  // 体重卡：没有数据时给下一步按钮，避免用户看死胡同。
-  const stats = weightStats(Array.isArray(weights) ? weights : []);
-  const weightCard = el('div', { className: 'card card--half' },
-    el('div', { className: 'card__head' },
-      el('div', { className: 'card__title', text: '体重' }),
-      el('button', { className: 'btn btn--ghost btn--sm', text: '记录', onClick: () => go('#/weight') }),
+  const caloriesCard = el('div', { className: 'card card--span2 energy', attr: { 'data-card-id': 'calories' } },
+    el('div', { className: 'card__head energy-label' }, '净摄入', el('span', { className: 'card__title', text: '热量' })),
+    el('div', { className: 'energy-top' },
+      el('div', {},
+        el('div', { className: 'primary-number' }, fmtKcal(cal.net), el('span', { text: ' kcal' })),
+        el('div', { className: 'energy-target', text: `目标 ${fmtKcal(cal.target)} kcal` }),
+      ),
+      el('div', { className: 'energy-ring', attr: { 'aria-label': ringLabel, role: 'img' } },
+        ring({ value: cal.net, max: cal.target, label: ringLabel, unit: 'kcal', color: cal.isNetOver ? 'var(--energy-warn)' : 'var(--energy-arc)' }),
+        el('strong', { text: `${cal.netPct}%` }),
+      ),
+    ),
+    el('div', { className: 'dash-cal-stats' },
+      statBlock('总摄入', fmtKcal(cal.intake), 'kcal', { from: 0, to: cal.intake }),
+      statBlock('运动', fmtKcal(cal.burned), 'kcal', { from: 0, to: cal.burned }),
+      balanceBlock,
+    ),
+    el('details', { className: 'energy-info' },
+      el('summary', { text: '计算明细' }),
+      el('div', { text: formulaNote }),
     ),
   );
-  if (stats.latest == null) {
-    weightCard.appendChild(emptyState('还没有体重记录', '记录第一次体重', () => go('#/weight')));
-  } else {
-    const delta = stats.delta7;
-    weightCard.appendChild(el('div', { className: 'row row--between' },
-      statBlock('最近一次', fmt1(showWeight(stats.latest)), weightLabel, { from: 0, to: showWeight(stats.latest), format: fmt1 }),
-      el('div', { className: 'col align-end' },
-        el('div', { className: 'label', text: '较 7 天前' }),
-        el('div', {
-          className: `strong ${delta != null && delta > 0 ? 'trend-up' : 'trend-down'}`,
-          text: delta == null ? '—' : `${delta > 0 ? '+' : ''}${fmt1(showWeight(delta))} ${weightLabel}`,
-        }),
-        el('div', { className: 'muted', text: stats.latestDate || '' }),
-      ),
-    ));
-  }
-  mountCard(weightCard);
 
-  // 动效接线（只在这一处收口）：先按顺序挂卡片的错峰入场，再打开页面作用域并排一次
-  // 「摘掉进度起点」的帧回调 —— 本页所有进度条 / 环因此同一帧从 0 长到终值。
-  // 两个入口都在总闸关闭时什么都不做（>50 张卡片时 staggerEnter 也会整批关掉）。
+  const stats = weightStats(Array.isArray(weights) ? weights : []);
+  const delta7Text = stats.delta7 == null
+    ? '暂无7日对比'
+    : `${stats.delta7 > 0 ? '+' : ''}${fmt1(showWeight(stats.delta7))} ${weightLabel}`;
+
+  const weightMini = el('button', {
+    className: 'dash-mini-card',
+    type: 'button',
+    attr: { 'data-card-id': 'weight', 'aria-label': '查看体重详情' },
+    onClick: () => go('#/weight'),
+  },
+    el('span', { className: 'dash-mini-card__label', text: '体重' }),
+    el('span', { className: 'dash-mini-card__val', text: stats.latest == null ? '未记录' : `${fmt1(showWeight(stats.latest))} ${weightLabel}` }),
+    el('span', { className: 'dash-mini-card__sub', text: delta7Text }),
+  );
+  const waterMini = el('button', {
+    className: 'dash-mini-card',
+    type: 'button',
+    attr: { 'data-card-id': 'water', 'aria-label': '查看饮水详情' },
+    onClick: () => go('#/water'),
+  },
+    el('span', { className: 'dash-mini-card__label', text: '饮水' }),
+    el('span', { className: 'dash-mini-card__val', text: `${fmtKcal(waterMl)} ml` }),
+    el('span', { className: 'dash-mini-card__sub', text: `目标 ${fmtKcal(waterTarget)} ml` }),
+  );
+  const trainingMini = el('button', {
+    className: 'dash-mini-card',
+    type: 'button',
+    attr: { 'data-card-id': 'training', 'aria-label': '查看训练与运动记录' },
+    onClick: () => go('#/training?tab=log'),
+  },
+    el('span', { className: 'dash-mini-card__label', text: '运动' }),
+    el('span', { className: 'dash-mini-card__val', text: `${fmtKcal(burned)} kcal` }),
+    el('span', { className: 'dash-mini-card__sub', text: exerciseCount ? `${exerciseCount} 次记录` : '今日暂无记录' }),
+  );
+
+  const cardMap = {
+    calories: caloriesCard,
+    macros: macroCard(intake, dayItems, targets, goals),
+    weight: weightMini,
+    water: waterMini,
+    training: trainingMini,
+    trend: el('div', { hidden: true }),
+  };
+
+  const layout = settings && settings.homeLayout && typeof settings.homeLayout === 'object' ? settings.homeLayout : {};
+  const hiddenSet = new Set(Array.isArray(layout.hidden) ? layout.hidden : []);
+  const rawOrder = Array.isArray(layout.order) ? layout.order : DEFAULT_HOME_ORDER;
+  const order = [...rawOrder.filter((id) => id in cardMap), ...DEFAULT_HOME_ORDER.filter((id) => !rawOrder.includes(id))];
+
+  const cards = [];
+  const miniIds = new Set(['weight', 'water', 'training']);
+  const visibleMini = order.filter((id) => miniIds.has(id) && !hiddenSet.has(id)).map((id) => cardMap[id]);
+  let miniMounted = false;
+
+  for (const id of order) {
+    if (hiddenSet.has(id)) continue;
+    if (miniIds.has(id)) {
+      if (!miniMounted && visibleMini.length) {
+        const strip = el('div', { className: 'card--span2 dash-summary-strip' }, visibleMini);
+        root.appendChild(strip);
+        cards.push(...visibleMini);
+        miniMounted = true;
+      }
+      continue;
+    }
+    const node = cardMap[id];
+    if (!node) continue;
+    cards.push(node);
+    root.appendChild(node);
+  }
+
+  // 先把首屏放进页面。趋势只查前六天，第七天复用上面的同一份摘要。
+  const needTrend = cards.includes(cardMap.trend);
+  const [past, backup] = await Promise.all([
+    needTrend ? rangeSummary(daysAgo(6), daysAgo(1)).catch(() => []) : [],
+    exportStatus().catch(() => null),
+  ]);
+  if (getDbName() !== owner) return;
+  if (needTrend) {
+    const trend = buildTrendCard([...past, { date, kcal: intake.kcal, burned, water: waterMl, weightKg: summary.weight?.weightKg }], cal.target);
+    root.insertBefore(trend, cardMap.trend);
+    cardMap.trend.remove();
+    cards[cards.indexOf(cardMap.trend)] = trend;
+  }
+  if (needsBackupReminder(backup)) {
+    const children = Array.from(root.childNodes);
+    const core = children.includes(caloriesCard) ? caloriesCard : children[1];
+    root.insertBefore(backupBar(backup), children[children.indexOf(core) + 1] || null);
+  }
+  import('../js/update.js').then(({ initUpdateBanner }) => {
+    initUpdateBanner({ mount: node => root.insertBefore(node, root.firstChild) });
+  }).catch(() => {});
   staggerEnter(cards, { stepMs: 40 });
   armPageMotion(root);
 }

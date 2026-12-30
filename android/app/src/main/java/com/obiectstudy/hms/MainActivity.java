@@ -88,10 +88,14 @@ public class MainActivity extends Activity {
         webView.addJavascriptInterface(bridge, HmsBridge.JS_NAME);
 
         setContentView(webView);
+        String launchRoute = getIntent() != null ? getIntent().getStringExtra("hms_route") : null;
         if (savedInstanceState == null) {
-            webView.loadUrl(START_URL);
+            webView.loadUrl(launchRoute != null && launchRoute.startsWith("#/") ? START_URL + launchRoute : START_URL);
         } else {
             webView.restoreState(savedInstanceState);
+            if (launchRoute != null && launchRoute.startsWith("#/")) {
+                webView.evaluateJavascript("window.location.hash=" + org.json.JSONObject.quote(launchRoute) + ";", null);
+            }
         }
     }
 
@@ -205,6 +209,16 @@ public class MainActivity extends Activity {
     /** {@link HmsBridge} needs the live view to deliver callbacks; null once onDestroy ran. */
     WebView getWebView() {
         return webView;
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        String route = intent != null ? intent.getStringExtra("hms_route") : null;
+        if (webView != null && route != null && route.startsWith("#/")) {
+            webView.evaluateJavascript("window.location.hash=" + org.json.JSONObject.quote(route) + ";", null);
+        }
     }
 
     @Override

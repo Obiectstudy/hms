@@ -10,6 +10,7 @@ import {
   fileToDataUrl,
   parseModelJson,
   analyzeFoodPhoto,
+  estimateFoodByName,
   testConnection,
   applyFoodCorrections,
   REF_OBJECT_PROMPT_LINE,
@@ -75,6 +76,52 @@ function jsonResponse(body, status = 200) {
 
 const tests = [];
 const test = (name, fn) => tests.push({ name, fn });
+
+const exampleNutrition = { kcal: 260, carb: 50, protein: 9, fat: 3, fiber: 2, sodium: 270 };
+const nameResponse = data => jsonResponse({ choices: [{ message: { content: JSON.stringify(data) } }] });
+
+test('按名字估算只发食物名，模型不能改名或改成整份', async () => {
+  const food = await estimateFoodByName(' 大饼 ', {
+    apiKey: 'fixture', model: 'local-model', baseUrl: 'https://example.test/v1/',
+    fetchImpl: async (url, options) => {
+      eq(url, 'https://example.test/v1/chat/completions', '复用设置');
+      const body = JSON.parse(options.body);
+      eq(body.model, 'local-model', '模型');
+      eq(JSON.parse(body.messages[1].content), { food: '大饼' }, '最小请求');
+      assert(!options.body.includes('fixture') && !options.body.includes('image_url'), '禁止带密钥或照片正文');
+      return nameResponse({ name: '别的食物', grams: 200, assumption: '少油无馅', per100g: exampleNutrition });
+    },
+  });
+  eq(food, { name: '大饼', per100g: exampleNutrition, assumption: '少油无馅', aiEstimated: true }, '估算记录');
+});
+
+test('估算缺少可选营养时保留未知，零值仍有效', async () => {
+  const base = { kcal: 40, carb: 10, protein: 0, fat: 0 };
+  const food = await estimateFoodByName('示例', { apiKey: 'fixture', fetchImpl: async () =>
+    nameResponse({ per100g: { ...base, fiber: null, sodium: null } }) });
+  eq(food.per100g, base, '未知营养值');
+});
+
+test('估算拒绝非食品、错误单位、缺值及明显矛盾的数据', async () => {
+  for (const data of [{ unknown: true }, { per100g: {} }, ...[
+    { kcal: 1000 }, { kcal: 1 }, { fat: -1 }, { carb: '50g' }, { protein: null }, { carb: 98 }, { sodium: -10 },
+  ].map(patch => ({ per100g: { ...exampleNutrition, ...patch } }))]) {
+    await rejects(() => estimateFoodByName('测试', { apiKey: 'fixture', fetchImpl: async () => nameResponse(data) }), /可靠/, '拒绝非法营养');
+  }
+});
+
+test('估算缺 Key、无效名字、取消时不发送，HTTP 错误不暴露服务端原文', async () => {
+  let calls = 0;
+  const fetchImpl = async () => { calls++; return jsonResponse({ error: 'secret' }, 429); };
+  await rejects(() => estimateFoodByName('大饼', { fetchImpl }), /Key/, '缺 Key');
+  await rejects(() => estimateFoodByName(' ', { apiKey: 'x', fetchImpl }), /食物名/, '空白');
+  const ctrl = new AbortController();
+  ctrl.abort();
+  await rejects(() => estimateFoodByName('大饼', { apiKey: 'x', signal: ctrl.signal, fetchImpl }), /取消/, '取消');
+  eq(calls, 0, '无网络');
+  const err = await rejects(() => estimateFoodByName('大饼', { apiKey: 'x', fetchImpl }), /额度/, '429');
+  assert(!err.message.includes('secret'), '不能回显原文');
+});
 
 // ---------------------------------------------------------------- parseModelJson
 

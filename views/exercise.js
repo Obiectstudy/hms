@@ -1,7 +1,7 @@
 // 运动页（SPEC §7「运动」）：MET 估算净消耗（不含基础代谢），可手改。
 import { el, clear, toast, confirmDialog, emptyState, fmtKcal, fmtDateCN, fmtTime, staggerEnter, armPageMotion, countUp } from '../js/ui.js';
-import { localDateStr, EXERCISE_TYPES, estimateBurn } from '../js/nutrition.js';
-import { daySummary, logExercise, deleteExercise, recentWeights } from '../js/store.js';
+import { localDateStr, EXERCISE_TYPES, estimateBurn, kgToUnit, weightUnitLabel } from '../js/nutrition.js';
+import { daySummary, latestWeightOnOrBefore, getSettings, logExercise, deleteExercise } from '../js/store.js';
 
 /* ---------- 运动模式图（纯内联 SVG，不引任何外部资源） ----------
  * 24 种类型各一张 48×48 的手绘线稿；没有 <img src>、没有 <use href>、没有网络请求。
@@ -375,18 +375,37 @@ export function exerciseLabel(type, intensity) {
   return found ? `${base} · ${found}` : base;
 }
 
-export async function render(root) {
+export async function render(root, options = {}) {
   const date = localDateStr();
-  const [summary, weights] = await Promise.all([daySummary(date), recentWeights(1)]);
-  const latest = (Array.isArray(weights) && weights.length)
-    ? weights.slice().sort((a, b) => String(b.date).localeCompare(String(a.date)))[0]
-    : null;
-  // 没有体重数据时用 65kg 兜底，否则估算会变成 0 让用户以为功能坏了。
-  const weightKg = latest && Number(latest.weightKg) > 0 ? Number(latest.weightKg) : 65;
+  const [summary, latest, settings] = await Promise.all([
+    daySummary(date),
+    latestWeightOnOrBefore(date).catch(() => null),
+    getSettings().catch(() => null),
+  ]);
+  const weightUnit = settings && settings.weightUnit === 'jin' ? 'jin' : 'kg';
+  const unitLabel = weightUnitLabel(weightUnit);
+  const hasWeight = Boolean(latest && Number(latest.weightKg) > 0);
+  // 没有历史有效体重时用 65kg 作为估算默认值，并明确提示及提供录入入口。
+  const weightKg = hasWeight ? Number(latest.weightKg) : 65;
+  const shownWeight = weightUnit === 'jin' ? kgToUnit(weightKg, 'jin') : weightKg;
+  const weightSourceText = hasWeight
+    ? (latest.date === date
+      ? `按当前体重 ${shownWeight} ${unitLabel} 估算净消耗（不含基础代谢），可手动修改`
+      : `按当前体重 ${shownWeight} ${unitLabel}（最近记录 ${fmtDateCN(latest.date)}）估算净消耗（不含基础代谢），可手动修改`)
+    : `按默认估算体重 ${shownWeight} ${unitLabel}（尚未记录体重）估算净消耗（不含基础代谢），可手动修改`;
 
   root.appendChild(el('div', { className: 'col' },
-    el('div', { className: 'h1', text: '运动' }),
-    el('div', { className: 'muted', text: `按当前体重 ${weightKg} kg 估算净消耗（不含基础代谢），可手动修改` }),
+    el('div', { className: 'card__title', text: '快速记运动' }),
+    el('div', { className: 'muted', text: weightSourceText }),
+    !hasWeight
+      ? el('div', { className: 'row' },
+        el('button', {
+          className: 'btn btn--ghost btn--sm',
+          text: '去记录体重',
+          onClick: () => window.HMS.navigate('#/weight'),
+        }),
+      )
+      : null,
   ));
 
   const typeSelect = el('select', { className: 'select' },
@@ -441,11 +460,19 @@ export async function render(root) {
 
   typeSelect.addEventListener('change', () => { syncIntensity(); refreshEstimate(); });
   minutesInput.addEventListener('input', refreshEstimate);
+  const draft = options.draft || {};
+  if (draft.type) typeSelect.value = draft.type;
+  for (const [name, field] of Object.entries({ minutes: minutesInput, kcal: kcalInput, note: noteInput })) {
+    field.value = draft[name] ?? '';
+    field.addEventListener('input', () => { draft[name] = field.value; });
+  }
+  typeSelect.addEventListener('change', () => { draft.type = typeSelect.value; });
   syncIntensity();
   refreshEstimate();
 
   const saveBtn = el('button', { className: 'btn btn--primary btn--block', text: '保存运动' });
   saveBtn.addEventListener('click', async () => {
+    if (saveBtn.disabled) return;
     const minutes = Number(minutesInput.value);
     if (!Number.isFinite(minutes) || minutes <= 0 || minutes > 600) {
       toast('时长请填写 1~600 分钟', 'error');
@@ -465,10 +492,13 @@ export async function render(root) {
         note: noteInput.value.trim() || undefined,
         intensity: intensityValue() || undefined,
       });
+      options.onSaved?.();
       toast('运动已记录', 'ok');
+      if (typeof options.onMutated === 'function') options.onMutated();
       await window.HMS.refresh();
     } catch (err) {
       toast(`保存失败：${err && err.message ? err.message : err}`, 'error');
+    } finally {
       saveBtn.disabled = false;
     }
   });
@@ -564,6 +594,7 @@ export async function render(root) {
         try {
           await deleteExercise(item.id);
           toast('已删除', 'ok');
+          if (typeof options.onMutated === 'function') options.onMutated();
           await window.HMS.refresh();
         } catch (err) {
           toast(`删除失败：${err && err.message ? err.message : err}`, 'error');

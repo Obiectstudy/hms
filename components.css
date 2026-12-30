@@ -1,0 +1,89 @@
+.range-tabs { display: inline-flex; gap: 4px; }
+.range-tab { min-height: var(--touch-size); padding: 4px 10px; font-size: 12px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface-2); color: var(--text-2); cursor: pointer; }
+.range-tab.is-active { background: var(--brand-2); color: var(--on-brand); border-color: transparent; }
+
+/* 训练计划/会话/报表共用样式（C/D 阶段复用） */
+.rest-timer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--brand-soft);
+  color: var(--brand-ink);
+  font-weight: 700;
+}
+.set-row {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr) minmax(0, 1fr) auto;
+  gap: 6px;
+  align-items: center;
+}
+.set-row--done { opacity: .72; }
+.report-bar-row { display: flex; flex-direction: column; gap: 4px; }
+.detail-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.detail-row:last-child { border-bottom: 0; }
+.chip-active-warn { background: var(--warn-soft); color: var(--warn-ink); border-color: var(--warn-line); }
+:root {
+  --page-inset: 16px;
+  --block-gap: 12px;
+  --radius: 18px;
+  --touch-size: 44px;
+  --energy-bg: #302665;
+  --energy-end: #50409a;
+  --energy-arc: #d6ccff;
+  --energy-track: #ffffff30;
+  --energy-text: #fff;
+  --energy-secondary: #e0dcff;
+  --energy-warn: #ffd197;
+}
+:root[data-theme="light"] { --bg: #f4f5fa; --bg-top: #f7f8fc; --bg-bottom: #f1f2f8; }
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) { --bg: #f4f5fa; --bg-top: #f7f8fc; --bg-bottom: #f1f2f8; }
+}
+.page {
+  padding-inline: calc(var(--page-inset) + env(safe-area-inset-left)) calc(var(--page-inset) + env(safe-area-inset-right));
+  gap: var(--block-gap);
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+}
+.page > *, .card > *, .grid-2 > *, .grid-3 > * { min-width: 0; }
+.card { padding: 16px; border-radius: var(--radius); }
+.h1 { font-size: 24px; letter-spacing: -.025em; }
+.primary-number { font-size: 36px; font-weight: 750; line-height: 1.3; letter-spacing: -.03em; overflow-wrap: anywhere; }
+.primary-number span { font-size: 15px; font-weight: 500; letter-spacing: normal; white-space: nowrap; }
+.btn, .range-tab, .training-tab, .sheet__close, .dash-avatar, .dash-sync-pill, .report-link {
+  min-width: var(--touch-size);
+  min-height: var(--touch-size);
+}
+button:focus-visible, summary:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+.stat__unit { white-space: nowrap; }
+.date-nav {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px;
+  font-size: 14px;
+  text-align: center;
+}
+.date-nav .btn, .range-tab { padding-inline: 9px; font-size: 13px; white-space: nowrap; }
+.date-nav .btn:disabled { opacity: .45; }
+.date-nav .strong { font-size: 14px; }
+:is(.weight-bmi, .food-more, .nutrition-more, .energy-info, .report-details) > summary {
+  display: flex; justify-content: space-between; align-items: center; gap: 6px;
+  color: var(--text-2); font-size: 14px; cursor: pointer; min-height: var(--touch-size);
+}
+summary::-webkit-details-marker { display: none; }
+:is(.weight-bmi, .food-more, .nutrition-more, .energy-info, .report-details) > summary::after {
+  content: ''; display: block; width: 7px; height: 7px; margin-right: 6px;
+  border-right: 1.6px solid; border-bottom: 1.6px solid; transform: rotate(45deg);
+}
+details[open] > summary::after { transform: rotate(225deg); }
+@media (max-width: 365px) {
+  .card { padding: 13px; }
+  .date-nav .btn { padding-inline: 6px; }
+  .date-nav .strong { font-size: 13px; }
+  .range-tab { padding-inline: 6px; }
+}
+.divider.col, .divider.row { height: auto; background: transparent; border-top: 1px solid var(--line); padding-top: 12px; margin: 0; }

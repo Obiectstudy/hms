@@ -173,6 +173,38 @@ public final class HmsBridge {
         io.execute(() -> runInstall(spec));
     }
 
+    /** E03：同步可选的本地饮水/称重/训练提醒（拒绝通知权限不影响健康记录）。 */
+    @JavascriptInterface
+    public void syncReminders(String payload) {
+        if (isCancelled()) return;
+        host.runOnUiThread(() -> {
+            if (!alive()) return;
+            ReminderScheduler.saveAndSchedule(host, payload);
+        });
+    }
+
+    /** E03：切账号或退出时立即取消全部提醒。 */
+    @JavascriptInterface
+    public void cancelAllReminders() {
+        host.runOnUiThread(() -> ReminderScheduler.cancelAll(host));
+    }
+
+    /** E04：刷新桌面小组件最小摘要（支持隐私隐藏）。 */
+    @JavascriptInterface
+    public void updateWidgetSummary(String payload) {
+        if (isCancelled()) return;
+        host.runOnUiThread(() -> {
+            if (!alive()) return;
+            HmsWidgetProvider.saveAndRefresh(host, payload);
+        });
+    }
+
+    /** E04：切账号或退出时立即清除桌面小组件旧摘要。 */
+    @JavascriptInterface
+    public void clearWidgetSummary() {
+        host.runOnUiThread(() -> HmsWidgetProvider.clearAndRefresh(host));
+    }
+
     /**
      * Accepts both shapes the page may send: the JSON string that came back through
      * {@code __hmsUpdate}, or the live object from {@code window.HmsBridge.installUpdate(obj)}.

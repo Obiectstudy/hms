@@ -1,11 +1,17 @@
 // 健身页（第 6 个 tab）：动作库 + 器械库。详解一律在既有 openSheet 弹层里展开 —— 不跳页面、不换路由。
 // 数据层 js/gym.js 只读：本文件不改数据、不落库、不发网络请求、不引任何外部资源。
-// 示意图全部是内联 SVG 线稿（createElementNS 手写，不拼 innerHTML），每个肌群 / 每个器械分类各一张。
-import { el, clear, openSheet, emptyState, armPageMotion } from '../js/ui.js';
+// 列表用内联 SVG，详情按动作 ID 加载本地动态示意。
+import { el, clear, toast, openSheet, emptyState, armPageMotion } from '../js/ui.js';
+import { getDemo } from '../js/gym-poses.js';
+import { createDemoPlayer } from '../js/gym-player.js';
+import { renderExerciseThumb } from '../js/gym-thumb.js';
+import { getFavoriteExercises, toggleFavoriteExercise } from '../js/store.js';
 import {
   EXERCISES,
   EQUIPMENT,
   EXERCISE_GROUPS,
+  EXERCISE_EQUIPMENT,
+  EXERCISE_LEVELS,
   EQUIPMENT_CATEGORIES,
   exerciseById,
   equipmentById,
@@ -212,11 +218,24 @@ function section(title, body) {
 const tagPill = (text, modifier = '') => el('span', { className: 'pill ' + modifier, text: String(text) });
 
 /** 动作详解正文：要领 / 常见错误 / 呼吸节奏 / 替代动作（可点进另一个动作的详解）。 */
-function exerciseDetailBody(exercise, close) {
+function exerciseDetailBody(exercise, close, register, onFavoriteChange) {
   const body = el('div', { className: 'gym-sheet' });
-
+  const art = el('span', { className: 'gym-sheet__art' }, exerciseIllustration(exercise.group));
+  const guidance = el('div', { className: 'gym-sheet__guide' });
+  const details = el('details', { className: 'gym-notes' },
+    el('summary', { text: '动作要领与常见错误' }), guidance);
+  const demo = createDemoPlayer(exercise, () => {
+    // 绘制上下文在播放中丢失时，恢复静态图标和完整说明。
+    art.hidden = false;
+    details.open = true;
+  });
+  if (demo) {
+    register(demo.dispose);
+    body.appendChild(demo.player);
+    art.hidden = true;
+  }
   body.appendChild(el('div', { className: 'gym-sheet__hero' },
-    el('span', { className: 'gym-sheet__art' }, exerciseIllustration(exercise.group)),
+    art,
     el('div', { className: 'gym-sheet__tags' },
       tagPill(exercise.group, 'pill--group'),
       tagPill(exercise.equipment),
@@ -226,12 +245,50 @@ function exerciseDetailBody(exercise, close) {
   ));
 
   if (Array.isArray(exercise.secondary) && exercise.secondary.length) {
-    body.appendChild(el('div', { className: 'gym-sheet__p muted', text: '辅助肌群：' + exercise.secondary.join('、') }));
+    guidance.appendChild(el('div', { className: 'gym-sheet__p muted', text: '辅助肌群：' + exercise.secondary.join('、') }));
   }
 
-  body.appendChild(section('要领', listOf(exercise.cues)));
-  body.appendChild(section('常见错误', listOf(exercise.mistakes, 'gym-sheet__list gym-sheet__list--warn')));
-  body.appendChild(section('呼吸节奏', el('div', { className: 'gym-sheet__p', text: String(exercise.breathing || '全程均匀呼吸，不憋气') })));
+  guidance.appendChild(section('要领', listOf(exercise.cues)));
+  guidance.appendChild(section('常见错误', listOf(exercise.mistakes, 'gym-sheet__list gym-sheet__list--warn')));
+  guidance.appendChild(section('呼吸节奏', el('div', { className: 'gym-sheet__p', text: String(exercise.breathing || '全程均匀呼吸，不憋气') })));
+
+  // B06：突出「开始训练」与「收藏」入口（同步挂载，收藏状态异步回填，保持弹层零延迟打开）
+  const favBtn = el('button', {
+    className: 'btn btn--ghost btn--sm',
+    type: 'button',
+    text: '☆ 收藏',
+    attr: { 'aria-pressed': 'false' },
+  });
+  let isFav = false;
+  const paintFav = (flag) => {
+    isFav = Boolean(flag);
+    favBtn.textContent = isFav ? '★ 已收藏' : '☆ 收藏';
+    favBtn.className = `btn ${isFav ? 'btn--primary' : 'btn--ghost'} btn--sm`;
+    favBtn.setAttribute('aria-pressed', String(isFav));
+  };
+  getFavoriteExercises().then((list) => paintFav(list.includes(exercise.id))).catch(() => {});
+  favBtn.addEventListener('click', async () => {
+    try {
+      const next = await toggleFavoriteExercise(exercise.id);
+      paintFav(next.includes(exercise.id));
+      if (typeof onFavoriteChange === 'function') onFavoriteChange(next);
+    } catch (err) {
+      toast(`收藏失败：${err && err.message ? err.message : err}`, 'error');
+    }
+  });
+  const startTrainBtn = el('button', {
+    className: 'btn btn--primary btn--sm',
+    type: 'button',
+    text: '开始训练',
+    onClick: () => {
+      close();
+      if (typeof window !== 'undefined' && window.HMS) {
+        window.HMS.navigate(`#/training?tab=plans&exerciseId=${encodeURIComponent(exercise.id)}`);
+      }
+    },
+  });
+  body.appendChild(el('div', { className: 'row' }, startTrainBtn, favBtn));
+  body.appendChild(demo ? details : guidance);
 
   // 替代动作：点一下换成本弹层里的另一条详解（close 当前的、同一套 openSheet 再开一条）。
   const alts = (Array.isArray(exercise.alternatives) ? exercise.alternatives : [])
@@ -280,13 +337,16 @@ function equipmentDetailBody(equipment) {
  * 打开一个动作的详解弹层。未知 id 直接返回 null（不抛、不弹空弹层）。
  * 返回 openSheet 的 Promise（关闭时 settle），调用方不需要等它。
  */
-export function openExerciseDetail(id) {
+export function openExerciseDetail(id, options = {}) {
   const exercise = exerciseById(id);
   if (!exercise) return null;
-  return openSheet({
+  let dispose;
+  const sheet = openSheet({
     title: exercise.name,
-    content: ({ close }) => exerciseDetailBody(exercise, close),
+    content: ({ close }) => exerciseDetailBody(exercise, close, (cleanup) => { dispose = cleanup; }, options.onFavoriteChange),
   });
+  sheet.then(() => dispose?.());
+  return sheet;
 }
 
 /** 打开一个器械的详解弹层。未知 id 同样返回 null。 */
@@ -301,16 +361,20 @@ export function openEquipmentDetail(id) {
 
 /* ---------- 列表条目 ---------- */
 
-function exerciseItem(exercise) {
+function exerciseItem(exercise, { isFav = false, onFavoriteChange } = {}) {
+  const thumb = renderExerciseThumb(exercise.id, 44);
   return el('button', {
     className: 'gym-item',
     type: 'button',
     attr: { 'data-id': exercise.id },
-    onClick: () => { openExerciseDetail(exercise.id); },
+    onClick: () => { openExerciseDetail(exercise.id, { onFavoriteChange }); },
   },
-    el('span', { className: 'gym-item__icon' }, exerciseIllustration(exercise.group)),
+    el('span', { className: 'gym-item__icon' }, thumb || exerciseIllustration(exercise.group)),
     el('span', { className: 'gym-item__main' },
-      el('span', { className: 'gym-item__name', text: exercise.name }),
+      el('span', { className: 'gym-item__title' },
+        el('span', { className: 'gym-item__name', text: `${isFav ? '★ ' : ''}${exercise.name}` }),
+        getDemo(exercise.id) ? el('span', { className: 'gym-demo-label', text: '▶ 演示' }) : null,
+      ),
       el('span', { className: 'gym-item__tags' },
         tagPill(exercise.group, 'pill--group'),
         tagPill(exercise.equipment),
@@ -348,13 +412,49 @@ function normalize(value) {
   return String(value == null ? '' : value).toLowerCase().replace(/[\s\u3000]+/g, '');
 }
 
-/** 动作列表：空查询 + 无肌群 → 热门动作；有肌群 → 该肌群全部；有查询 → 检索结果。 */
-export function exerciseList({ query = '', group = '' } = {}) {
+/** 动作库是否全部都配有双视角演示（动态计算）。 */
+export function hasAllDemos() {
+  return EXERCISES.length > 0 && EXERCISES.every((item) => Boolean(getDemo(item.id)));
+}
+
+/** 器械关键字匹配：同时检查器械名称与器械库别名（如「龙门架」匹配「绳索」）。 */
+function matchesEquipmentQuery(exercise, term) {
+  if (!term) return false;
+  const eqName = normalize(exercise.equipment);
+  if (eqName.includes(term)) return true;
+  return EQUIPMENT.some((eq) => {
+    const names = [eq.name, ...(eq.aliases || [])].map(normalize);
+    return names.some((n) => n.includes(term)) && (eqName.includes(normalize(eq.name)) || (eq.aliases || []).some((a) => normalize(a) === eqName));
+  });
+}
+
+/** 默认展示热门动作（scope='featured'），切换到 'all' 或筛选/搜索时覆盖完整动作库。 */
+export function exerciseList({ query = '', group = '', level = '', equipment = '', favOnly = false, favIds = [], scope = 'featured', demosOnly = false } = {}) {
   const q = String(query || '').trim();
   const key = EXERCISE_GROUPS.includes(group) ? group : '';
-  if (!q && key) return exercisesByGroup(key);
-  const found = q ? searchExercises(q, EXERCISES.length) : searchExercises('', 20);
-  return key ? found.filter((item) => item.group === key) : found;
+  const lv = EXERCISE_LEVELS.includes(level) ? level : '';
+  const eq = EXERCISE_EQUIPMENT.includes(equipment) ? equipment : '';
+  const favSet = new Set(Array.isArray(favIds) ? favIds : []);
+  const showAll = scope === 'all' || demosOnly || Boolean(lv || eq || favOnly);
+  if (!q && !key && !showAll) return searchExercises('', 20);
+  if (!q && key && !demosOnly && !lv && !eq && !favOnly) return exercisesByGroup(key);
+  const term = normalize(q);
+  const base = q ? searchExercises(q, EXERCISES.length) : EXERCISES;
+  const seen = new Set(base.map((item) => item.id));
+  const extra = q
+    ? EXERCISES.filter((item) => !seen.has(item.id) && matchesEquipmentQuery(item, term))
+    : [];
+  const found = base.concat(extra);
+  return found.filter((item) => {
+    if (key && item.group !== key) return false;
+    if (lv && item.level !== lv) return false;
+    if (eq && item.equipment !== eq) return false;
+    if (favOnly && !favSet.has(item.id)) return false;
+    if (!demosOnly) return true;
+    // 演示需与查询的动作或器械一致，避免「哑铃卧推」通过短别名「卧推」命中杠铃动作。
+    return Boolean(getDemo(item.id))
+      && (!term || [item.name, ...item.aliases].some((name) => normalize(name).includes(term)) || matchesEquipmentQuery(item, term));
+  });
 }
 
 /** 器械列表：名称 / 别名子串匹配（空查询给全部），再按分类收窄。 */
@@ -370,12 +470,15 @@ export function equipmentList({ query = '', category = '' } = {}) {
 
 /* ---------- 页面 ---------- */
 
-export async function render(root) {
-  const state = { mode: 'exercise', group: '', category: '', query: '' };
+export async function render(root, filters = {}) {
+  const featuredCount = searchExercises('', EXERCISES.length).length;
+  const allDemosReady = hasAllDemos();
+  let favIds = await getFavoriteExercises().catch(() => []);
+  const state = filters.mode ? filters : Object.assign(filters, { mode: 'exercise', scope: 'featured', group: '', level: '', equipment: '', favOnly: false, category: '', query: '', demosOnly: false });
 
   root.appendChild(el('div', { className: 'col' },
     el('div', { className: 'h1', text: '健身' }),
-    el('div', { className: 'muted', text: EXERCISES.length + ' 个动作 · ' + EQUIPMENT.length + ' 种器械，点开看详解' }),
+    el('div', { className: 'muted', text: EXERCISES.length + ' 个动作 · ' + EQUIPMENT.length + ' 种器械，' + (allDemosReady ? '全部动作均含双视角演示' : '点开动作看演示') }),
   ));
 
   // 动作 / 器械 切换：页面内切换，不换路由（详解也一律走弹层）。
@@ -396,19 +499,98 @@ export async function render(root) {
   const search = el('input', {
     className: 'input gym-search',
     type: 'search',
-    placeholder: '搜动作，如「卧推」「深蹲」',
+    placeholder: '搜动作、别名或器械，如「卧推」「哑铃」',
     attr: { 'aria-label': '搜索动作', autocomplete: 'off' },
   });
   root.appendChild(search);
 
+  const scopeFeatured = el('button', {
+    className: 'chip gym-scope-btn is-active',
+    type: 'button',
+    text: '热门 (' + featuredCount + ')',
+    attr: { 'data-scope': 'featured', 'aria-pressed': 'true' },
+    onClick: () => { state.scope = 'featured'; paintScope(); paintList(); },
+  });
+  const scopeAll = el('button', {
+    className: 'chip gym-scope-btn',
+    type: 'button',
+    text: '全部 (' + EXERCISES.length + ')',
+    attr: { 'data-scope': 'all', 'aria-pressed': 'false' },
+    onClick: () => { state.scope = 'all'; state.favOnly = false; paintScope(); paintList(); },
+  });
+  const scopeFav = el('button', {
+    className: 'chip gym-scope-btn',
+    type: 'button',
+    text: '★ 收藏 (' + favIds.length + ')',
+    attr: { 'data-scope': 'fav', 'aria-pressed': 'false' },
+    onClick: () => { state.favOnly = !state.favOnly; paintScope(); paintList(); },
+  });
+  const scopeRow = el('div', { className: 'row gym-scope-row', attr: { role: 'group', 'aria-label': '动作范围' } }, scopeFeatured, scopeAll, scopeFav);
+  root.appendChild(scopeRow);
+
+  const levelSelect = el('select', { className: 'select', attr: { 'aria-label': '按难度筛选' } },
+    el('option', { value: '', text: '全部难度' }),
+    EXERCISE_LEVELS.map((lv) => el('option', { value: lv, text: lv })),
+  );
+  levelSelect.addEventListener('change', () => { state.level = levelSelect.value; paintList(); });
+  const equipSelect = el('select', { className: 'select', attr: { 'aria-label': '按器械筛选' } },
+    el('option', { value: '', text: '全部器械' }),
+    EXERCISE_EQUIPMENT.map((eq) => el('option', { value: eq, text: eq })),
+  );
+  equipSelect.addEventListener('change', () => { state.equipment = equipSelect.value; paintList(); });
+  const extraFilters = el('div', { className: 'grid-2' }, levelSelect, equipSelect);
+  root.appendChild(extraFilters);
+
   const chips = el('div', { className: 'chips gym-chips', attr: { role: 'group', 'aria-label': '筛选' } });
   const caption = el('div', { className: 'muted gym-caption' });
+  const resetFilters = () => {
+    state.query = '';
+    search.value = '';
+    state.level = '';
+    state.equipment = '';
+    state.favOnly = false;
+    levelSelect.value = '';
+    equipSelect.value = '';
+    if (isExercise()) state.group = '';
+    else state.category = '';
+    state.demosOnly = false;
+    paintScope();
+    paintChips();
+    paintList();
+  };
+  const clearBtn = el('button', {
+    className: 'btn btn--ghost btn--sm gym-clear-filter',
+    type: 'button',
+    text: '清空筛选',
+    hidden: true,
+    onClick: resetFilters,
+  });
+  // 全部动作均已配齐演示时移除冗余「只看演示」筛选，保留清晰的播放入口。
+  const demos = !allDemosReady ? el('button', {
+    className: 'gym-demo-filter', text: '只看演示', type: 'button',
+    attr: { 'aria-pressed': 'false' },
+    onClick: () => { state.demosOnly = !state.demosOnly; paintList(); },
+  }) : null;
   const list = el('div', { className: 'gym-list' });
   root.appendChild(chips);
-  root.appendChild(caption);
+  root.appendChild(el('div', { className: 'row row--between' }, caption, el('div', { className: 'row' }, clearBtn, demos)));
   root.appendChild(list);
 
   const isExercise = () => state.mode === 'exercise';
+
+  function paintScope() {
+    const active = isExercise();
+    scopeRow.hidden = !active;
+    extraFilters.hidden = !active;
+    const isFeatured = state.scope === 'featured' && !state.favOnly;
+    scopeFeatured.className = 'chip gym-scope-btn' + (isFeatured ? ' is-active' : '');
+    scopeAll.className = 'chip gym-scope-btn' + (state.scope === 'all' && !state.favOnly ? ' is-active' : '');
+    scopeFav.className = 'chip gym-scope-btn' + (state.favOnly ? ' is-active' : '');
+    scopeFav.textContent = '★ 收藏 (' + favIds.length + ')';
+    scopeFeatured.setAttribute('aria-pressed', String(isFeatured));
+    scopeAll.setAttribute('aria-pressed', String(state.scope === 'all' && !state.favOnly));
+    scopeFav.setAttribute('aria-pressed', String(state.favOnly));
+  }
 
   function paintChips() {
     clear(chips);
@@ -441,36 +623,62 @@ export async function render(root) {
   function paintList() {
     clear(list);
     const query = state.query;
+    const trimmed = String(query).trim();
+    const hasFilter = Boolean(trimmed || (isExercise() ? (state.group || state.level || state.equipment || state.favOnly) : state.category) || state.demosOnly);
     const items = isExercise()
-      ? exerciseList({ query, group: state.group })
+      ? exerciseList({ query, group: state.group, level: state.level, equipment: state.equipment, favOnly: state.favOnly, favIds, scope: state.scope, demosOnly: state.demosOnly })
       : equipmentList({ query, category: state.category });
     const noun = isExercise() ? '个动作' : '种器械';
 
-    if (isExercise() && !String(query).trim() && !state.group) {
+    clearBtn.hidden = !hasFilter;
+    if (demos) {
+      demos.hidden = !isExercise();
+      demos.setAttribute('aria-pressed', String(state.demosOnly));
+    }
+    paintScope();
+    if (isExercise() && state.demosOnly) {
+      caption.textContent = '动作演示 · 共 ' + items.length + ' 个动作';
+    } else if (isExercise() && state.favOnly) {
+      caption.textContent = '收藏动作 · 共 ' + items.length + ' ' + noun;
+    } else if (isExercise() && !trimmed && !state.group && !state.level && !state.equipment && state.scope === 'featured') {
       caption.textContent = '热门动作 · 共 ' + items.length + ' ' + noun;
-    } else if (query) {
+    } else if (isExercise() && !trimmed && !state.group && !state.level && !state.equipment && state.scope === 'all') {
+      caption.textContent = '全部动作 · 共 ' + items.length + ' ' + noun;
+    } else if (trimmed) {
       caption.textContent = '搜到 ' + items.length + ' ' + noun;
     } else {
       caption.textContent = '共 ' + items.length + ' ' + noun;
     }
 
     if (!items.length) {
-      list.appendChild(emptyState('没有匹配的' + (isExercise() ? '动作' : '器械') + '，换个说法试试'));
+      list.appendChild(emptyState(isExercise() && state.favOnly
+        ? '还没有收藏的动作，点开任意动作即可收藏'
+        : isExercise() && state.demosOnly
+          ? '没有匹配的演示，换个关键词或肌群试试'
+          : '没有匹配的' + (isExercise() ? '动作' : '器械') + '，换个说法试试', hasFilter ? '清空筛选' : null, hasFilter ? resetFilters : null));
       return;
     }
-    for (const item of items) list.appendChild(isExercise() ? exerciseItem(item) : equipmentItem(item));
+    const favSet = new Set(favIds);
+    for (const item of items) {
+      list.appendChild(isExercise()
+        ? exerciseItem(item, { isFav: favSet.has(item.id), onFavoriteChange: (next) => { favIds = next; paintScope(); paintList(); } })
+        : equipmentItem(item));
+    }
   }
 
-  function paintMode() {
+  function paintMode(restore = false) {
     const active = isExercise();
     segAction.className = 'gym-seg__btn' + (active ? ' is-active' : '');
     segGear.className = 'gym-seg__btn' + (active ? '' : ' is-active');
     segAction.setAttribute('aria-selected', active ? 'true' : 'false');
     segGear.setAttribute('aria-selected', active ? 'false' : 'true');
-    search.placeholder = active ? '搜动作，如「卧推」「深蹲」' : '搜器械，如「史密斯」「跑步机」';
+    search.placeholder = active ? '搜动作、别名或器械，如「卧推」「哑铃」' : '搜器械，如「史密斯」「跑步机」';
     search.setAttribute('aria-label', active ? '搜索动作' : '搜索器械');
-    state.query = '';
-    search.value = '';
+    if (!restore) state.query = '';
+    search.value = state.query;
+    levelSelect.value = state.level;
+    equipSelect.value = state.equipment;
+    paintScope();
     paintChips();
     paintList();
   }
@@ -482,8 +690,7 @@ export async function render(root) {
     paintList();
   });
 
-  paintChips();
-  paintList();
+  paintMode(true);
   // 动效只挂「点击手感」的作用域；列表内容同步入树，读文本永远是终值。
   armPageMotion(root);
 }

@@ -36,7 +36,27 @@ import {
   buildRangeRows,
   buildCSV,
   stripSyncSecrets,
+  stripExportSecrets,
+  waterUndoInfo,
+  recordWaterAdd,
+  clearWaterHistoryForDate,
+  consumeWaterUndo,
 } from './pure.js';
+import {
+  TRAINING_PLANS_KEY,
+  WORKOUT_SESSIONS_KEY,
+  REST_TIMER_KEY,
+  normalizePlan,
+  normalizePlans,
+  buildPplPresetPlans,
+  duplicatePlan,
+  movePlanOrder,
+  normalizeWorkoutSession,
+  normalizeWorkoutSessions,
+  createSessionFromPlan,
+  createQuickSession,
+  buildCompletedSession,
+} from './training.js';
 
 // 与 js/vision.js 的 DEFAULT_* 保持一致；这里写字面量是为了不跨边界 import 别人的文件
 // qwen-vl-max 在部分百炼账号上返回 404 model_not_found，实测可用的默认是 qwen3-vl-plus
@@ -53,6 +73,11 @@ const DEFAULT_SETTINGS = {
 // 作息偏移的允许区间：-3 小时（作息偏早）～ +4 小时（新疆 +2 小时留足余量）
 const SLOT_OFFSET_MIN = -180;
 const SLOT_OFFSET_MAX = 240;
+
+export const THEME_MODES = ['light', 'dark', 'system'];
+export const THEME_ACCENTS = ['purple', 'teal', 'blue', 'rose'];
+export const DEFAULT_HOME_ORDER = ['calories', 'macros', 'weight', 'water', 'training', 'trend'];
+const FAVORITE_EXERCISES_KEY = 'favoriteExercises';
 
 // 无档案 / 档案不全时的保底目标（与 nutrition.js 的 SAFE_TARGET_INPUT 同口径：
 // 男 60kg / 170cm / 30 岁 / 久坐 + 维持档 → 1800 kcal、蛋白 60kg×1.1≈65g、水 max(1700, 2100)=2100ml）。
@@ -86,8 +111,9 @@ const LAST_EXPORTED_KEY = 'lastExportedAt';
 // 与 js/sync.js 的 SYNC_STATE_KEY 必须一致（logic.test.mjs 有用例钉死）。
 // 这里写字面量而不是 import：不给 store.js 添一条新的跨模块依赖。
 const SYNC_STATE_KEY = 'syncState';
+const WATER_HISTORY_KEY = 'waterHistory';
 // 每次导出/同步都会变的 meta 字段：留在同步数据体里会让内容校验和永远算成「有改动」
-const SYNC_VOLATILE_META_KEYS = [SYNC_STATE_KEY, LAST_EXPORTED_KEY];
+const SYNC_VOLATILE_META_KEYS = [SYNC_STATE_KEY, LAST_EXPORTED_KEY, WATER_HISTORY_KEY, REST_TIMER_KEY];
 
 function num(v, fallback = 0) {
   const n = Number(v);
@@ -150,16 +176,38 @@ export async function saveProfile(p) {
 }
 
 /**
- * 最新体重（kg）。override 给了正数就直接用（currentDailyTargets 用 profile 里刚记的体重，
- * 免得它比 IDB 里的 weights 慢一拍）；否则读 weights。
+ * 截至目标日（含）的最近一条有效体重记录（排除未来记录与非法/非正体重）。
+ * 保留 recentWeights(days) 原有天数窗口接口不变；运动页与目标计算统一走这里。
  */
-async function latestWeightKg(override) {
+export async function latestWeightOnOrBefore(date) {
+  const targetDate = todayOf(date);
+  const rows = await db.newestRows('weights', {
+    through: targetDate, limit: 1,
+    accept: w => /^\d{4}-\d{2}-\d{2}$/.test(w.date) && num(w.weightKg) > 0,
+  });
+  let best = null;
+  for (const w of rows) {
+    if (!w || typeof w.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(w.date)) continue;
+    if (w.date > targetDate) continue;
+    const kg = num(w.weightKg);
+    if (!(kg > 0)) continue;
+    if (!best || w.date > best.date || (w.date === best.date && num(w.createdAt) >= num(best.createdAt))) {
+      best = w;
+    }
+  }
+  return best ? { ...best } : null;
+}
+
+/**
+ * 最新体重（kg）。override 给了正数就直接用（currentDailyTargets 用 profile 里刚记的体重，
+ * 免得它比 IDB 里的 weights 慢一拍）；否则取截至目标日（默认今天）的最近有效记录，排除未来记录。
+ */
+async function latestWeightKg(override, asOfDate) {
   const forced = num(override);
   if (forced > 0) return forced;
   try {
-    const rows = await db.getAll('weights');
-    const stats = weightStats(rows);
-    return stats.latest;
+    const latest = await latestWeightOnOrBefore(asOfDate);
+    return latest ? num(latest.weightKg) || null : null;
   } catch {
     // 目标估算不该因为 IDB 不可用就整页崩掉，退化成按安全默认体重估
     return null;
@@ -323,7 +371,9 @@ function normalizeSlotOffset(v) {
 export async function getSettings() {
   const saved = await db.getMeta('settings', null);
   const src = saved && typeof saved === 'object' ? saved : {};
-  return {
+  const themeMode = THEME_MODES.includes(src.themeMode) ? src.themeMode : 'light';
+  const themeAccent = THEME_ACCENTS.includes(src.themeAccent) ? src.themeAccent : 'purple';
+  const out = {
     apiKey: text(src.apiKey),
     model: text(src.model) || DEFAULT_SETTINGS.model,
     baseUrl: text(src.baseUrl) || DEFAULT_SETTINGS.baseUrl,
@@ -331,10 +381,14 @@ export async function getSettings() {
     weightUnit: normalizeWeightUnit(src.weightUnit),
     // 同样：旧数据没有这个键 -> 0，视图层拿到的永远是 -180..240 的整数
     slotOffsetMinutes: normalizeSlotOffset(src.slotOffsetMinutes),
+    themeMode,
+    themeAccent,
   };
+  if (src.homeLayout && typeof src.homeLayout === 'object') out.homeLayout = src.homeLayout;
+  return out;
 }
 
-/** 部分更新：只传 apiKey 时不能把 weightUnit / model / baseUrl / slotOffsetMinutes 冲掉。 */
+/** 部分更新：只传 apiKey 时不能把其他字段冲掉；新偏好仅在显式设置或非默认时落库以兼容既有断言。 */
 export async function saveSettings(s) {
   const cur = await getSettings();
   const src = s && typeof s === 'object' ? s : {};
@@ -344,15 +398,212 @@ export async function saveSettings(s) {
     baseUrl: text(src.baseUrl) || cur.baseUrl || DEFAULT_SETTINGS.baseUrl,
     weightUnit: src.weightUnit === undefined ? cur.weightUnit : normalizeWeightUnit(src.weightUnit),
   };
-  // 作息偏移：显式传了就归一后写入；0 = 「不偏移」= 等同于没设置，不为 0 时不必往 meta 里加键
-  // （既有断言钉死了旧数据 / 云端快照里 meta.settings 的形状，缺键时读出仍是 0，行为等价）。
   const slotOffset = src.slotOffsetMinutes === undefined
     ? cur.slotOffsetMinutes
     : normalizeSlotOffset(src.slotOffsetMinutes);
-  // 显式传了就落库（哪怕 0 = 不偏移）；没传且从没设过 -> 不凭空加键。
-  // 理由：旧数据 / 云端快照里的 meta.settings 形状被既有断言钉死，缺键读出来同样是 0，行为等价。
   if (src.slotOffsetMinutes !== undefined || slotOffset !== 0) next.slotOffsetMinutes = slotOffset;
+  const themeMode = src.themeMode === undefined
+    ? cur.themeMode
+    : (THEME_MODES.includes(src.themeMode) ? src.themeMode : 'light');
+  if (src.themeMode !== undefined || themeMode !== 'light') next.themeMode = themeMode;
+  const themeAccent = src.themeAccent === undefined
+    ? cur.themeAccent
+    : (THEME_ACCENTS.includes(src.themeAccent) ? src.themeAccent : 'purple');
+  if (src.themeAccent !== undefined || themeAccent !== 'purple') next.themeAccent = themeAccent;
+  const homeLayout = src.homeLayout !== undefined ? src.homeLayout : cur.homeLayout;
+  if (homeLayout && typeof homeLayout === 'object') next.homeLayout = homeLayout;
   await db.setMeta('settings', next);
+}
+
+// ---------- 收藏动作（B06，按账号分库存储） ----------
+
+export async function getFavoriteExercises() {
+  const raw = await db.getMeta(FAVORITE_EXERCISES_KEY, []);
+  if (!Array.isArray(raw)) return [];
+  return [...new Set(raw.filter((id) => typeof id === 'string' && id.trim()).map((id) => id.trim()))];
+}
+
+export async function toggleFavoriteExercise(id) {
+  const key = text(id);
+  if (!key) return getFavoriteExercises();
+  const current = await getFavoriteExercises();
+  const next = current.includes(key) ? current.filter((item) => item !== key) : [...current, key];
+  await db.setMeta(FAVORITE_EXERCISES_KEY, next);
+  return next;
+}
+
+// ---------- 训练系统（C01–C05，存 meta：账号隔离 + 导入导出 + 云同步自动覆盖） ----------
+
+export async function getTrainingPlans({ includeDeleted = false } = {}) {
+  const list = normalizePlans(await db.getMeta(TRAINING_PLANS_KEY, []));
+  return includeDeleted ? list : list.filter((p) => !p.deletedAt);
+}
+
+export async function saveTrainingPlan(input) {
+  const existing = await getTrainingPlans({ includeDeleted: true });
+  const now = Date.now();
+  const plan = normalizePlan({ ...input, updatedAt: now }, existing.length, now);
+  if (!plan) throw new Error('训练计划名称不能为空');
+  const idx = existing.findIndex((p) => p.id === plan.id);
+  const next = existing.slice();
+  if (idx >= 0) next[idx] = { ...plan, createdAt: existing[idx].createdAt, order: Number.isFinite(Number(input?.order)) ? Number(input.order) : existing[idx].order };
+  else next.push(plan);
+  await db.setMeta(TRAINING_PLANS_KEY, next);
+  return plan;
+}
+
+export async function importPplPresets() {
+  const existing = await getTrainingPlans({ includeDeleted: true });
+  const presets = buildPplPresetPlans();
+  const byId = new Set(existing.map((p) => p.id));
+  const toAdd = presets.filter((p) => !byId.has(p.id));
+  if (!toAdd.length) return existing.filter((p) => !p.deletedAt);
+  const merged = existing.concat(toAdd.map((p, i) => ({ ...p, order: existing.length + i })));
+  await db.setMeta(TRAINING_PLANS_KEY, merged);
+  return merged.filter((p) => !p.deletedAt);
+}
+
+export async function duplicateTrainingPlan(planId) {
+  const existing = await getTrainingPlans({ includeDeleted: true });
+  const target = existing.find((p) => p.id === planId && !p.deletedAt);
+  if (!target) throw new Error('找不到要复制的计划');
+  const copy = duplicatePlan(target, Date.now(), existing.length);
+  await db.setMeta(TRAINING_PLANS_KEY, [...existing, copy]);
+  return copy;
+}
+
+export async function reorderTrainingPlan(planId, dir) {
+  const existing = await getTrainingPlans({ includeDeleted: true });
+  const next = movePlanOrder(existing, planId, dir);
+  await db.setMeta(TRAINING_PLANS_KEY, next);
+  return next.filter((p) => !p.deletedAt);
+}
+
+export async function deleteTrainingPlan(planId) {
+  const existing = await getTrainingPlans({ includeDeleted: true });
+  const now = Date.now();
+  const next = existing.map((p) => (p.id === planId ? { ...p, deletedAt: now, updatedAt: now } : p));
+  await db.setMeta(TRAINING_PLANS_KEY, next);
+}
+
+export async function getWorkoutSessions({ includeDeleted = false } = {}) {
+  const list = normalizeWorkoutSessions(await db.getMeta(WORKOUT_SESSIONS_KEY, []));
+  return includeDeleted ? list : list.filter((s) => !s.deletedAt);
+}
+
+export async function getActiveWorkoutSession() {
+  const list = await getWorkoutSessions();
+  return list.find((s) => s.status === 'in_progress') || null;
+}
+
+export async function saveWorkoutSession(session) {
+  const existing = await getWorkoutSessions({ includeDeleted: true });
+  const now = Date.now();
+  const norm = normalizeWorkoutSession({ ...session, updatedAt: now }, now);
+  if (!norm) throw new Error('训练会话数据无效');
+  const idx = existing.findIndex((s) => s.id === norm.id);
+  const next = existing.slice();
+  if (idx >= 0) next[idx] = norm;
+  else next.unshift(norm);
+  await db.setMeta(WORKOUT_SESSIONS_KEY, next);
+  // 若已完成且修改了时长/消耗，同步更新关联的运动记录（防双记）
+  if (norm.status === 'completed' && norm.linkedExerciseId != null) {
+    const linked = await db.get('exercises', Number(norm.linkedExerciseId)).catch(() => null);
+    if (linked) {
+      await db.put('exercises', {
+        ...linked,
+        date: norm.date,
+        minutes: norm.minutes,
+        kcalBurned: norm.kcalBurned,
+        note: `训练完成：${norm.planName}`,
+      });
+    }
+  }
+  return norm;
+}
+
+export async function startWorkoutFromPlan(planId, date) {
+  const plans = await getTrainingPlans();
+  const plan = plans.find((p) => p.id === planId);
+  if (!plan) throw new Error('训练计划不存在');
+  const session = createSessionFromPlan(plan, { date: todayOf(date) });
+  return saveWorkoutSession(session);
+}
+
+export async function startQuickWorkout(exerciseId, date) {
+  const session = createQuickSession(exerciseId, { date: todayOf(date) });
+  return saveWorkoutSession(session);
+}
+
+/** 幂等完成训练：重复点击只写入一次关联的 exercises 记录，绝不双计消耗（C04）。 */
+const completingSessions = new Set();
+export async function completeWorkout(sessionId, { note } = {}) {
+  if (completingSessions.has(sessionId)) {
+    const cur = (await getWorkoutSessions()).find((s) => s.id === sessionId);
+    return { session: cur || null, alreadyCompleted: true };
+  }
+  completingSessions.add(sessionId);
+  try {
+    const existing = await getWorkoutSessions({ includeDeleted: true });
+    const target = existing.find((s) => s.id === sessionId && !s.deletedAt);
+    if (!target) throw new Error('训练会话不存在');
+    const latestWeight = await latestWeightOnOrBefore(target.date).catch(() => null);
+    const weightKg = latestWeight && Number(latestWeight.weightKg) > 0 ? Number(latestWeight.weightKg) : 65;
+    const res = buildCompletedSession(note !== undefined ? { ...target, note } : target, { weightKg });
+    if (res.alreadyCompleted) return res;
+
+    let linkedExerciseId = res.session.linkedExerciseId;
+    if (linkedExerciseId == null) {
+      linkedExerciseId = await logExercise({
+        date: res.session.date,
+        type: 'strength',
+        minutes: res.session.minutes,
+        kcalBurned: res.session.kcalBurned,
+        note: `训练完成：${res.session.planName}`,
+      });
+    }
+    const finalSession = { ...res.session, linkedExerciseId: Number(linkedExerciseId) };
+    const next = existing.map((s) => (s.id === sessionId ? finalSession : s));
+    await db.setMeta(WORKOUT_SESSIONS_KEY, next);
+    await clearRestTimer();
+    return { session: finalSession, alreadyCompleted: false, summary: res.summary };
+  } finally {
+    completingSessions.delete(sessionId);
+  }
+}
+
+export async function abandonWorkout(sessionId) {
+  const existing = await getWorkoutSessions({ includeDeleted: true });
+  const now = Date.now();
+  const next = existing.map((s) => (s.id === sessionId ? { ...s, status: 'abandoned', endedAt: now, updatedAt: now } : s));
+  await db.setMeta(WORKOUT_SESSIONS_KEY, next);
+  await clearRestTimer();
+}
+
+export async function deleteWorkoutSession(sessionId) {
+  const existing = await getWorkoutSessions({ includeDeleted: true });
+  const target = existing.find((s) => s.id === sessionId);
+  const now = Date.now();
+  const next = existing.map((s) => (s.id === sessionId ? { ...s, deletedAt: now, updatedAt: now } : s));
+  await db.setMeta(WORKOUT_SESSIONS_KEY, next);
+  if (target && target.linkedExerciseId != null) {
+    await db.del('exercises', Number(target.linkedExerciseId)).catch(() => {});
+  }
+}
+
+export async function getRestTimer() {
+  const raw = await db.getMeta(REST_TIMER_KEY, null);
+  return raw && typeof raw === 'object' && Number.isFinite(Number(raw.endsAt)) ? raw : null;
+}
+
+export async function setRestTimer(timer) {
+  if (!timer) { await clearRestTimer(); return null; }
+  await db.setMeta(REST_TIMER_KEY, timer);
+  return timer;
+}
+
+export async function clearRestTimer() {
+  await db.del('meta', REST_TIMER_KEY);
 }
 
 // ---------- 体重 ----------
@@ -400,7 +651,7 @@ export async function deleteWeight(date) {
 export async function recentWeights(days = 30) {
   const span = Math.max(1, Math.round(num(days, 30)));
   const cutoff = daysAgo(span - 1);
-  const rows = await db.getAll('weights');
+  const rows = await db.dateRange('weights', cutoff);
   return rows
     .filter((w) => typeof w?.date === 'string' && w.date >= cutoff)
     .sort((a, b) => (a.date === b.date ? 0 : a.date < b.date ? -1 : 1))
@@ -479,7 +730,7 @@ export async function deleteMealTemplate(id) {
 
 /** 只吃最近 200 条 meals；排序/去重/limit 全在 pure.js 里可测。 */
 export async function recentFoodItems(limit = 12) {
-  return collectRecentFoodItems(await db.getAll('meals'), limit);
+  return collectRecentFoodItems(await db.newestRows('meals', { limit: 200, wholeDay: true }), limit);
 }
 
 // ---------- 视觉识别纠错映射 / 拍照辅助偏好（同样只放 meta，不新增 object store、不抬 IDB 版本号） ----------
@@ -577,24 +828,67 @@ async function writeWater(targetDate, value) {
   );
 }
 
-/** 归零即删除该日记录（走同一条链：与并发的 addWater 之间也不会互相覆盖）。 */
+/** 查询某日饮水是否可可靠撤销及上一次添加的毫升数（按账号分库 + 按日期隔离）。 */
+export async function getWaterUndoInfo(date) {
+  const targetDate = todayOf(date);
+  const [current, history] = await Promise.all([
+    getWater(targetDate),
+    db.getMeta(WATER_HISTORY_KEY, null),
+  ]);
+  return waterUndoInfo(history, targetDate, current);
+}
+
+/** 归零即删除该日记录（走同一条链：与并发的 addWater 之间也不会互相覆盖），并使撤销历史失效。 */
 export function setWater(date, ml) {
   const targetDate = todayOf(date);
-  return withWaterLock(targetDate, () => writeWater(targetDate, Math.max(0, Math.round(num(ml)))));
+  return withWaterLock(targetDate, async () => {
+    const next = Math.max(0, Math.round(num(ml)));
+    await writeWater(targetDate, next);
+    const history = await db.getMeta(WATER_HISTORY_KEY, null);
+    if (history && typeof history === 'object' && targetDate in history) {
+      await db.setMeta(WATER_HISTORY_KEY, clearWaterHistoryForDate(history, targetDate));
+    }
+  });
 }
 
 /**
  * 加/减水量：读当前值、加增量、写回是一个原子操作（同一日期上的调用串行执行），
  * 所以同一帧里的两次连点会依次落地成 500，而不是互相覆盖成 250。
+ * 正向添加会记录到当前账号当前日期的撤销栈；负向扣减则使历史失效（不猜测后续撤销）。
  * 返回这次操作之后的当日总量。
  */
 export function addWater(date, deltaMl) {
   const targetDate = todayOf(date);
   return withWaterLock(targetDate, async () => {
+    const delta = Math.round(num(deltaMl));
     const current = await getWater(targetDate);
-    const value = Math.max(0, Math.round(current + num(deltaMl)));
+    const value = Math.max(0, Math.round(current + delta));
     await writeWater(targetDate, value);
+    const history = await db.getMeta(WATER_HISTORY_KEY, null);
+    if (delta > 0 && value > 0) {
+      await db.setMeta(WATER_HISTORY_KEY, recordWaterAdd(history, targetDate, current, delta, value));
+    } else if (history && typeof history === 'object' && targetDate in history) {
+      await db.setMeta(WATER_HISTORY_KEY, clearWaterHistoryForDate(history, targetDate));
+    }
     return value;
+  });
+}
+
+/** 撤销该账号目标日期上一次可靠的成功添加（复用日期串行锁；无可靠历史时不扣减、不猜测）。 */
+export function undoLastWater(date) {
+  const targetDate = todayOf(date);
+  return withWaterLock(targetDate, async () => {
+    const [current, history] = await Promise.all([
+      getWater(targetDate),
+      db.getMeta(WATER_HISTORY_KEY, null),
+    ]);
+    const plan = consumeWaterUndo(history, targetDate, current);
+    if (!plan.ok) {
+      return { ok: false, undoneMl: 0, water: current, reason: plan.reason };
+    }
+    await writeWater(targetDate, plan.nextMl);
+    await db.setMeta(WATER_HISTORY_KEY, plan.history);
+    return { ok: true, undoneMl: plan.undoneMl, water: plan.nextMl, reason: 'ok' };
   });
 }
 
@@ -645,10 +939,10 @@ export async function rangeSummary(fromDate, toDate) {
   const from = todayOf(fromDate);
   const to = todayOf(toDate);
   const [weights, meals, exercises, waters] = await Promise.all([
-    db.getAll('weights'),
-    db.getAll('meals'),
-    db.getAll('exercises'),
-    db.getAll('waters'),
+    db.dateRange('weights', from, to),
+    db.dateRange('meals', from, to),
+    db.dateRange('exercises', from, to),
+    db.dateRange('waters', from, to),
   ]);
   return buildRangeRows({ fromDate: from, toDate: to, weights, meals, exercises, waters });
 }
@@ -663,22 +957,28 @@ export async function markExported() {
 export async function exportStatus() {
   const [last, weights, meals] = await Promise.all([
     db.getMeta(LAST_EXPORTED_KEY, null),
-    db.getAll('weights'),
-    db.getAll('meals'),
+    db.hasRows('weights'),
+    db.hasRows('meals'),
   ]);
   const ts = Number(last);
   const lastExportedAt = Number.isFinite(ts) && ts > 0 ? ts : null;
   return {
     lastExportedAt,
     days: daysSinceExport(lastExportedAt),
-    hasData: weights.length > 0 || meals.length > 0,
+    hasData: weights || meals,
   };
 }
 
-/** 导出全量 JSON：schemaVersion / exportedAt 由 db.dumpAll 提供。成功返回前记一笔导出时间。 */
+/** 只读脱敏快照（不写 lastExportedAt，供统计/预览等只读场景使用）。 */
+export async function getReadOnlySnapshot() {
+  const payload = await db.dumpAll();
+  return stripExportSecrets({ app: 'hms', ...payload });
+}
+
+/** 导出全量 JSON（默认剔除 API Key、令牌等凭据，仅保留业务数据与 photoCount）。成功返回前记一笔导出时间。 */
 export async function exportJSON() {
   const payload = await db.dumpAll();
-  const result = { app: 'hms', ...payload };
+  const result = stripExportSecrets({ app: 'hms', ...payload });
   await markExported();
   return result;
 }
@@ -733,16 +1033,14 @@ export async function clearSyncState() {
 }
 
 /**
- * 同步用的数据体：复用 exportJSON（全量 dump + 记导出时间），只抹掉三个每次都变的字段——
- * 顶层 exportedAt、meta.syncState、meta.lastExportedAt。
- * 不抹的话 checksum() 每次都不同，「本地有没有改动」就永远是「有」，同步退化成每次全量对推。
- * 最后再 stripSyncSecrets：这条链路产出的东西就是要上云的那份，密钥一个字节都不出去。
+ * 同步用的数据体：直接基于 db.dumpAll()（只读，绝不刷新 lastExportedAt！），
+ * 抹掉每次都变的易变 meta 字段与顶层 exportedAt，并剔除所有凭据字段。
  */
 export async function getSyncPayload() {
-  const payload = await exportJSON();
-  const meta = { ...payload.meta };
+  const payload = await db.dumpAll();
+  const meta = { ...(payload.meta && typeof payload.meta === 'object' ? payload.meta : {}) };
   for (const key of SYNC_VOLATILE_META_KEYS) delete meta[key];
-  const out = { ...payload, meta };
+  const out = { app: 'hms', ...payload, meta };
   delete out.exportedAt;
-  return stripSyncSecrets(out);
+  return stripExportSecrets(stripSyncSecrets(out));
 }

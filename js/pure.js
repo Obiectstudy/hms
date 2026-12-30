@@ -14,7 +14,7 @@ import { round1, sumItems, netKcal, groupByDate, localDateStr, parseDateStr } fr
  * 这里原样再导出，所以 db.js / store.js 拿到的与 sync.js 用的是同一份实现
  * （logic 用例钉住三个名字身份相等，杜绝两份实现漂移）。
  */
-export { SYNC_EXCLUDED_SETTINGS, stripSyncSecrets, mergeRemoteIntoLocal } from './sync.js';
+export { SYNC_EXCLUDED_SETTINGS, stripSyncSecrets, mergeRemoteIntoLocal, stripExportSecrets, isSensitiveKey } from './sync.js';
 
 export const SLOTS = ['breakfast', 'lunch', 'dinner', 'snack'];
 export const BUSINESS_STORES = ['weights', 'meals', 'exercises', 'waters'];
@@ -77,6 +77,7 @@ export function normalizeMealItem(item) {
   if (item.fiber != null) out.fiber = round1(nonNegative(item.fiber));
   if (item.sodium != null) out.sodium = round1(nonNegative(item.sodium));
   if (CONFIDENCE.includes(item.confidence)) out.confidence = item.confidence;
+  if (item.aiEstimated === true) out.aiEstimated = true;
   const foodId = text(item.foodId);
   if (foodId) out.foodId = foodId;
   return out;
@@ -731,4 +732,152 @@ export function buildCSV({ weights = [], meals = [], exercises = [], waters = []
   }
 
   return `\ufeff${lines.join('\r\n')}\r\n`;
+}
+
+// ---------- 饮水撤销历史（meta.waterHistory：按账号分库 + 按日期独立栈） ----------
+
+export const WATER_HISTORY_MAX_DAYS = 30;
+export const WATER_HISTORY_MAX_ENTRIES = 50;
+
+function positiveInt(v) {
+  const n = Math.round(num(v));
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/** 归一化饮水添加历史：只保留合法日期、非负期望值、正整数添加序列，并裁剪过期日期。 */
+export function normalizeWaterHistory(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const entries = [];
+  for (const [key, val] of Object.entries(raw)) {
+    const date = validDate(key);
+    if (!date || !val || typeof val !== 'object' || Array.isArray(val)) continue;
+    const list = (Array.isArray(val.entries) ? val.entries : [])
+      .map(positiveInt)
+      .filter((n) => n > 0)
+      .slice(-WATER_HISTORY_MAX_ENTRIES);
+    const expectedMl = Math.max(0, int(val.expectedMl));
+    if (!list.length || expectedMl <= 0) continue;
+    entries.push([date, { expectedMl, entries: list }]);
+  }
+  entries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const kept = entries.slice(-WATER_HISTORY_MAX_DAYS);
+  const out = {};
+  for (const [date, val] of kept) out[date] = val;
+  return out;
+}
+
+/** 给定当前水量，判断能否可靠撤销上一次成功添加（总量与历史期望不一致时禁用，绝不猜测）。 */
+export function waterUndoInfo(rawHistory, date, currentMl) {
+  const targetDate = validDate(date);
+  const current = Math.max(0, int(currentMl));
+  if (!targetDate || current <= 0) return { canUndo: false, lastMl: null, count: 0 };
+  const map = normalizeWaterHistory(rawHistory);
+  const rec = map[targetDate];
+  if (!rec || !rec.entries.length || rec.expectedMl !== current) {
+    return { canUndo: false, lastMl: null, count: 0 };
+  }
+  const lastMl = rec.entries[rec.entries.length - 1];
+  if (!Number.isFinite(lastMl) || lastMl <= 0) return { canUndo: false, lastMl: null, count: 0 };
+  return { canUndo: true, lastMl, count: rec.entries.length };
+}
+
+/** 记录一次成功的正向添加。若此前水量已被外部覆盖，则从新基线重新起栈，避免误撤历史。 */
+export function recordWaterAdd(rawHistory, date, prevMl, deltaMl, nextMl) {
+  const map = normalizeWaterHistory(rawHistory);
+  const targetDate = validDate(date);
+  const delta = positiveInt(deltaMl);
+  const prev = Math.max(0, int(prevMl));
+  const next = Math.max(0, int(nextMl));
+  if (!targetDate || delta <= 0 || next <= 0) return map;
+  const existing = map[targetDate];
+  const baseEntries = (existing && existing.expectedMl === prev) ? existing.entries.slice() : [];
+  baseEntries.push(delta);
+  map[targetDate] = {
+    expectedMl: next,
+    entries: baseEntries.slice(-WATER_HISTORY_MAX_ENTRIES),
+  };
+  return normalizeWaterHistory(map);
+}
+
+/** 清除某日撤销历史（手动改总量、负向扣减或外部同步覆盖后调用）。 */
+export function clearWaterHistoryForDate(rawHistory, date) {
+  const map = normalizeWaterHistory(rawHistory);
+  const targetDate = validDate(date);
+  if (targetDate) delete map[targetDate];
+  return map;
+}
+
+/** 弹出上一次成功添加并返回新水量与新历史；若不可靠则 ok:false 且不改变水量。 */
+export function consumeWaterUndo(rawHistory, date, currentMl) {
+  const map = normalizeWaterHistory(rawHistory);
+  const targetDate = validDate(date);
+  const current = Math.max(0, int(currentMl));
+  const info = waterUndoInfo(map, targetDate, current);
+  if (!info.canUndo || !info.lastMl) {
+    return { ok: false, undoneMl: 0, nextMl: current, history: map, reason: 'no-reliable-history' };
+  }
+  const rec = map[targetDate];
+  const entries = rec.entries.slice(0, -1);
+  const nextMl = Math.max(0, current - info.lastMl);
+  if (!entries.length || nextMl <= 0) {
+    delete map[targetDate];
+  } else {
+    map[targetDate] = { expectedMl: nextMl, entries };
+  }
+  return { ok: true, undoneMl: info.lastMl, nextMl, history: normalizeWaterHistory(map), reason: 'ok' };
+}
+
+// ---------- 总摄入 vs 净摄入统一口径（A07） ----------
+
+/** 统一计算总摄入、运动消耗、净摄入、目标占比与超出/剩余值（绝不重复扣减运动）。 */
+export function calorieComparison({ intakeKcal = 0, burnedKcal = 0, calorieTarget = 1800 } = {}) {
+  const intake = Math.max(0, Math.round(num(intakeKcal)));
+  const burned = Math.max(0, Math.round(num(burnedKcal)));
+  const net = netKcal(intake, burned);
+  const rawTarget = Math.round(num(calorieTarget));
+  const target = rawTarget > 0 ? rawTarget : 1800;
+  const intakePct = Math.round((intake / target) * 100);
+  const netPct = Math.round((net / target) * 100);
+  const diffNet = target - net;
+  const diffIntake = target - intake;
+  return {
+    intake,
+    burned,
+    net,
+    target,
+    intakePct,
+    netPct,
+    remaining: diffNet > 0 ? diffNet : 0,
+    overNet: diffNet < 0 ? -diffNet : 0,
+    isNetOver: diffNet < 0,
+    remainingIntake: diffIntake > 0 ? diffIntake : 0,
+    overIntake: diffIntake < 0 ? -diffIntake : 0,
+    isIntakeOver: diffIntake < 0,
+  };
+}
+
+// ---------- 隐私文案三态（A03） ----------
+
+/** 按当前账号与同步状态生成准确隐私说明，绝不承诺「永不上云」。 */
+export function privacySummaryCopy({ loggedIn = false, username = '', savedAt = null, dirty = null } = {}) {
+  const syncWhen = Number.isFinite(Number(savedAt)) && Number(savedAt) > 0
+    ? (() => {
+      const d = new Date(Number(savedAt));
+      const p = (n) => String(n).padStart(2, '0');
+      return `${d.getFullYear()}/${p(d.getMonth() + 1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+    })()
+    : '尚未同步成功';
+  const dirtyText = dirty === true ? '有未同步改动' : (dirty === false ? '已全部同步' : '改动状态待确认');
+  const who = text(username) || '云端账号';
+
+  return {
+    mode: loggedIn ? 'cloud' : 'local',
+    shortText: loggedIn ? `已登录云同步（${who}）` : '仅本机保存',
+    localDetail: '未登录云同步时，健康记录只保存在当前设备的 IndexedDB（按账号分库隔离），不会上传云端。',
+    cloudDetail: loggedIn
+      ? `已登录云同步（${who}）：健康记录（不含 API Key、登录令牌及照片原件）会在改动后或手动同步时上传至腾讯云开发；最近成功同步：${syncWhen}（${dirtyText}）。`
+      : '开启云同步后，健康记录（不含 API Key、登录令牌及照片原件）才会上传至腾讯云开发；退出登录后恢复为仅本机保存。',
+    visionDetail: '拍照或相册识别会发送当前压缩照片。食物搜索默认在本机进行，点击 AI 估算才会将食物名发送至配置的识别服务，可能产生费用。API Key 仅保存在本机。',
+    backupDetail: '普通 JSON 备份默认剔除 API Key、登录令牌等凭据，且不包含照片原件（仅含 photoCount 计数）；照片原件仅保存在本机浏览器/应用存储中。',
+  };
 }

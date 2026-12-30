@@ -8,7 +8,7 @@ import {
   dbNameForAccount, LEGACY_DB_NAME, MAX_ACCOUNTS,
 } from '../js/accounts.js';
 import { currentAccount, switchAccount, getSyncState, setSyncState } from '../js/store.js';
-import { dumpAll, loadAll, getMeta, setMeta } from '../js/db.js';
+import { dumpAll, loadAll, getMeta, setMeta, beginSync, syncLabelOf } from '../js/db.js';
 import {
   baseUrl as CLOUD_BASE_URL, isCloudConfigured, readCloudAuth, writeCloudAuth,
   clearCloudToken, bindAccountServerId,
@@ -19,6 +19,8 @@ import {
   runSyncOnce, createSyncScheduler, readConflictBackup, syncDigestOf,
   encodePayloadForUpload, createStreamCompressor, utf8Bytes, PUSH_BODY_LIMIT_BYTES,
 } from '../js/sync.js';
+import { exportBackupJSON } from './settings.js';
+import { clearWidgetSummary, cancelNativeReminders } from '../js/reminders.js';
 
 const go = (hash) => window.HMS.navigate(hash);
 const refresh = () => window.HMS.refresh();
@@ -28,7 +30,7 @@ const messageOf = (error) => (error && error.message ? error.message : String(er
 const isLegacy = (account) => dbNameForAccount(account) === LEGACY_DB_NAME;
 
 // 同步层的存储接口：js/sync.js 保持「零 import 的纯函数层」，存储与网络都由调用方注入。
-const SYNC_STORAGE = { dumpAll, getSyncState, setSyncState, loadAll, getMeta, setMeta };
+const SYNC_STORAGE = { beginSync, dumpAll, getSyncState, setSyncState, loadAll, getMeta, setMeta };
 
 const USERNAME_RE = /^[A-Za-z0-9_]{3,32}$/;
 const PASSWORD_MIN = 8;
@@ -117,6 +119,7 @@ async function readSyncStatus(summary) {
     rev,
     savedAt: Number(state?.savedAt) > 0 ? Math.floor(Number(state.savedAt)) : null,
     dirty,
+    syncLabel: syncLabelOf(true, state, dirty),
     backupAt: backup ? backup.savedAt : null,
   };
 }
@@ -301,6 +304,13 @@ export async function render(root, deps = {}) {
 
   // ---- 当前账号 ----
   const legacyCurrent = isLegacy(current);
+  const accountPrivacyLine = el('div', { className: 'muted', text: '' });
+  const paintAccountPrivacy = () => {
+    accountPrivacyLine.textContent = loggedIn
+      ? `已开启云同步：云端账号 ${cloudAuth.username || cloudAuth.serverId} · 最近成功同步：${fmtWhen(status.savedAt)}（${status.syncLabel === '同步失败' ? '同步失败' : status.dirty === true ? '有未同步改动' : (status.dirty === false ? '已全部同步' : '改动待确认')}）。API Key、登录令牌和照片原件不会同步。`
+      : '仅本机保存：数据只存在这台设备的 IndexedDB，不会上传云端（主动拍照识别时仅将压缩照片发往所配接口）。';
+  };
+  paintAccountPrivacy();
   root.appendChild(el('div', { className: 'card col' },
     el('div', { className: 'card__head', style: { marginBottom: '0' } },
       el('div', { className: 'card__title', text: '当前账号' }),
@@ -323,9 +333,7 @@ export async function render(root, deps = {}) {
         );
       }),
     ),
-    el('div', { className: 'muted', text: loggedIn
-      ? `已开启云同步：云端账号 ${cloudAuth.username || cloudAuth.serverId}`
-      : '数据只存在这台设备' }),
+    accountPrivacyLine,
   ));
 
   // ---- 云同步 ----
@@ -343,6 +351,7 @@ export async function render(root, deps = {}) {
     summary = await readLocalSummary();
     status = await readSyncStatus(summary);
     upload = cloudReady ? await readUploadPlan(summary, cloudAuth?.token ?? '', status.rev) : null;
+    paintAccountPrivacy();
     const next = buildCloudCard();
     cloudCard.replaceChildren(...next.childNodes);
   }
@@ -444,11 +453,16 @@ export async function render(root, deps = {}) {
       card.appendChild(el('div', { className: 'cloud-warn', text: `存在冲突副本：${fmtWhen(status.backupAt)} 的本机数据已在本机备份（冲突时不会静默覆盖），需要时可在设置页导出查看。` }));
     }
 
-    // 上传体积接近 / 超出上限：都在这里说清楚，别等网关回 413（那个响应还没有 CORS 头）
     if (upload?.overLimit) {
-      card.appendChild(el('div', { className: 'cloud-warn', text: `本机数据已超出单次上传上限（${fmtBytes(upload.limitBytes)}）：同步会失败。请先在设置页导出备份，再清理部分历史数据。` }));
-    } else if (upload && upload.bytes > upload.limitBytes * 0.8) {
-      card.appendChild(el('div', { className: 'cloud-warn', text: `本机数据已用到单次上传上限的 ${Math.round((upload.bytes / upload.limitBytes) * 100)}%：继续增长会同步失败，建议先在设置页导出备份。` }));
+      card.appendChild(el('div', { className: 'cloud-warn' },
+        el('div', { text: `本机数据已超出单次上传上限（${fmtBytes(upload.limitBytes)}）：同步已阻止且未丢失任何记录。请先导出备份。` }),
+        el('button', { className: 'btn btn--ghost btn--sm', type: 'button', text: '立即导出 JSON 备份', onClick: guard(() => exportBackupJSON()) }),
+      ));
+    } else if (upload && upload.bytes > upload.limitBytes * 0.7) {
+      card.appendChild(el('div', { className: 'cloud-warn' },
+        el('div', { text: `本机数据已用到单次上传上限的 ${Math.round((upload.bytes / upload.limitBytes) * 100)}%：建议提前导出备份。` }),
+        el('button', { className: 'btn btn--ghost btn--sm', type: 'button', text: '提前导出备份', onClick: guard(() => exportBackupJSON()) }),
+      ));
     }
     if (!compressionReady) {
       card.appendChild(el('div', { className: 'cloud-note', text: '当前环境不支持压缩上传（老浏览器）：数据超过单次上传上限时无法同步，建议先导出备份或换一台设备。' }));
@@ -626,6 +640,8 @@ export async function render(root, deps = {}) {
     });
     if (!ok) return;
     clearCloudToken(current.id); // 只清令牌：本机数据与「已绑定云端」的记录都留着
+    clearWidgetSummary();
+    cancelNativeReminders();
     await refresh();
     toast('已退出登录，本机数据未动', 'ok');
   }
@@ -664,6 +680,8 @@ export async function render(root, deps = {}) {
       toast('已经在这个账号');
       return;
     }
+    clearWidgetSummary();
+    cancelNativeReminders();
     await switchAccount(account.id); // 换库：库名跟着账号走，页面按新库重画
     await refresh();
     toast(`已切换到 ${account.name}`, 'ok');

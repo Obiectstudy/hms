@@ -485,10 +485,11 @@ export async function run() {
     return mod;
   };
 
-  const renderView = async (name) => {
+  const renderView = async (name, options) => {
     const mod = await loadView(name);
     const root = new dom.FakeNode('div');
-    await mod.render(root);
+    if (options === undefined) await mod.render(root);
+    else await mod.render(root, options);
     roots.set(name, root);
     return root;
   };
@@ -526,9 +527,8 @@ export async function run() {
       const text = nodeText(root);
       assert.ok(root.childNodes.length > 0, '根节点没有子元素');
       assertNoLeak(text, 'dashboard');
-      // 用户决策（结构变更）：饮水 / 运动 / 今日餐次三块已从今日页移除（各自有专页），
-      // 所以这里断言的是「今日页剩下的骨架」：总览标题 + 热量 + 宏量营养素（含钠）。
-      for (const needle of ['今日总览', '热量', '碳水', '蛋白质', '脂肪', '钠', '宏量营养素', '每日目标']) {
+      // B03 结构：紧凑首屏 + 热量 / 宏量营养素与目标（合并原每日目标卡）/ 体重·饮水·运动只读摘要 / 近 7 日趋势。
+      for (const needle of ['今日总览', '热量', '碳水', '蛋白质', '脂肪', '钠', '宏量营养素与目标', '近 7 日趋势', '体重', '饮水', '运动']) {
         assert.ok(text.includes(needle), `缺少「${needle}」`);
       }
       assert.ok(text.includes(SEED.weightKg.toFixed(1)), `缺少最新体重 ${SEED.weightKg}`);
@@ -592,12 +592,21 @@ export async function run() {
       const text = nodeText(root);
       assert.ok(root.childNodes.length > 0, '根节点没有子元素');
       assertNoLeak(text, 'settings');
-      for (const needle of ['个人档案', '每日目标', '视觉识别', '导出 JSON', '清空所有健康数据']) {
-        assert.ok(text.includes(needle), `缺少「${needle}」`);
+      // B07 二级菜单总览应列出全部 7 个分项
+      for (const needle of ['账号与同步', '个人档案', '目标与作息', '识别设置', '外观', '数据与备份', '关于']) {
+        assert.ok(text.includes(needle), `设置一级菜单缺少「${needle}」`);
       }
+      const visionRoot = await renderView('settings', { section: 'vision' });
+      assertNoLeak(nodeText(visionRoot), 'settings(vision)');
+      assert.ok(nodeText(visionRoot).includes('视觉识别'), '识别子页缺少「视觉识别」');
       // API Key 必须是密码框（明文展示会在真机上被旁人看到）
-      const keyInput = root.walk().find((n) => n.tagName === 'input' && (n.type === 'password' || n.attributes.type === 'password'));
+      const keyInput = visionRoot.walk().find((n) => n.tagName === 'input' && (n.type === 'password' || n.attributes.type === 'password'));
       assert.ok(keyInput, 'API Key 输入框不是 type=password');
+      const dataRoot = await renderView('settings', { section: 'data' });
+      assertNoLeak(nodeText(dataRoot), 'settings(data)');
+      for (const needle of ['导出 JSON', '清空所有健康数据']) {
+        assert.ok(nodeText(dataRoot).includes(needle), `数据子页缺少「${needle}」`);
+      }
     });
 
     await checkAsync('debug 渲染', async () => {
@@ -685,6 +694,14 @@ export async function run() {
 
       fireClick(findButton(root, '保存体重'));
       await tick(140);
+      // B05：同日覆盖前弹出二次确认，确认后才落库并销毁弹层。
+      const overwriteModal = dom.body.childNodes.find((n) => n.className === 'modal-backdrop');
+      assert.ok(overwriteModal, '同日保存体重前应弹出覆盖确认');
+      assert.ok(overwriteModal.textOf().includes('覆盖已有体重记录？'), `覆盖确认标题不对：${overwriteModal.textOf()}`);
+      assert.ok(overwriteModal.textOf().includes('68.4') && overwriteModal.textOf().includes('73.3'), `覆盖确认应显示新旧数值：${overwriteModal.textOf()}`);
+      fireClick(findButton(overwriteModal, '确认覆盖'));
+      await tick(140);
+      assert.equal(dom.body.childNodes.some((n) => n.className === 'modal-backdrop'), false, '确认覆盖后弹层应关闭');
       const summary = await store.daySummary(today);
       assert.ok(summary.weight, '保存后当日没有体重记录');
       assert.equal(summary.weight.weightKg, 73.3, '落库值应等于大号数字（kg）');
@@ -732,6 +749,12 @@ export async function run() {
 
       fireClick(findButton(root, '保存体重'));
       await tick(140);
+      const overwriteModal = dom.body.childNodes.find((n) => n.className === 'modal-backdrop');
+      assert.ok(overwriteModal, '按斤同日覆盖保存前应弹出覆盖确认');
+      assert.ok(overwriteModal.textOf().includes('146.6') && overwriteModal.textOf().includes('181.2'), `覆盖确认应显示斤单位新旧值：${overwriteModal.textOf()}`);
+      fireClick(findButton(overwriteModal, '确认覆盖'));
+      await tick(140);
+      assert.equal(dom.body.childNodes.some((n) => n.className === 'modal-backdrop'), false, '确认覆盖后弹层应关闭');
       const summary = await store.daySummary(today);
       assert.equal(summary.weight.weightKg, 90.6, '181.2 斤应存成 90.6 kg');
 
@@ -812,8 +835,8 @@ export async function run() {
       const status = await store.exportStatus();
       assert.equal(status.days, 0, '导出后没有记下备份时间');
 
-      // 设置页「数据」区也要能看到上次备份时间（状态是异步读的，等一拍再断言）
-      const settingsRoot = await renderView('settings');
+      // 设置页「数据与备份」子页也要能看到上次备份时间（状态是异步读的，等一拍再断言）
+      const settingsRoot = await renderView('settings', { section: 'data' });
       await tick(120);
       const settingsText = nodeText(settingsRoot);
       assert.ok(settingsText.includes('上次备份：今天'), `设置页没有显示上次备份：${settingsText.slice(0, 260)}`);
@@ -1141,7 +1164,7 @@ export async function run() {
         update.dismissVersion(5);
         const settingsCalls = [];
         win.HmsBridge = fakeBridge(remote, settingsCalls);
-        const root = await renderView('settings');
+        const root = await renderView('settings', { section: 'about' });
         const checkBtn = findButton(root, '检查更新');
         assert.ok(checkBtn, '设置页没有「检查更新」按钮');
         fireClick(checkBtn);
@@ -1180,7 +1203,7 @@ export async function run() {
       const update = await import('../js/update.js');
       dropBridge();
       try {
-        const root = await renderView('settings');
+        const root = await renderView('settings', { section: 'about' });
         fireClick(findButton(root, '检查更新'));
         await tick(40);
         const action = byClass(root, 'update-check')[0];
@@ -1212,7 +1235,7 @@ export async function run() {
             }, 0);
           },
         };
-        const root2 = await renderView('settings');
+        const root2 = await renderView('settings', { section: 'about' });
         fireClick(findButton(root2, '检查更新'));
         await tick(80);
         const action2 = byClass(root2, 'update-check')[0];
@@ -1233,7 +1256,7 @@ export async function run() {
       const calls = [];
       win.HmsBridge = fakeBridge({ ok: true, versionCode: 4, versionName: '1.3.0' }, calls);
       try {
-        const root = await renderView('settings');
+        const root = await renderView('settings', { section: 'about' });
         fireClick(findButton(root, '检查更新'));
         await tick(80);
         const action = byClass(root, 'update-check')[0];
@@ -1358,7 +1381,7 @@ export async function run() {
       try {
         // 原生桥报网络不通：设置页要把「试过几个地址」显示出来，而不是笼统「检查失败」
         win.HmsBridge = fakeBridge({ ok: false, error: '网络不通，无法检查更新（已试 2 个地址）', kind: 'network', attempts: 2 }, []);
-        const root = await renderView('settings');
+        const root = await renderView('settings', { section: 'about' });
         fireClick(findButton(root, '检查更新'));
         await tick(80);
         const action = byClass(root, 'update-check')[0];
@@ -1369,7 +1392,7 @@ export async function run() {
 
         // 清单内容不对：同一位置说的是「清单」而不是「网络」，两类失败不能混成一句
         win.HmsBridge = fakeBridge({ ok: false, error: '版本清单内容不对：缺少 versionCode（已试 2 个地址）', kind: 'manifest', attempts: 2 }, []);
-        const root2 = await renderView('settings');
+        const root2 = await renderView('settings', { section: 'about' });
         fireClick(findButton(root2, '检查更新'));
         await tick(80);
         const action2 = byClass(root2, 'update-check')[0];
@@ -1378,7 +1401,7 @@ export async function run() {
 
         // 已是最新：显示当前版本，且不得出现「检查失败」
         win.HmsBridge = fakeBridge({ ok: true, latest: true, versionCode: 4, versionName: '1.3.0' }, []);
-        const root3 = await renderView('settings');
+        const root3 = await renderView('settings', { section: 'about' });
         fireClick(findButton(root3, '检查更新'));
         await tick(80);
         const action3 = byClass(root3, 'update-check')[0];
@@ -1387,7 +1410,7 @@ export async function run() {
 
         // 老壳子（把「已是最新」当 ok:false 回传）：也不能落成「检查失败」
         win.HmsBridge = fakeBridge({ ok: false, error: '已是最新版本 1.3.0' }, []);
-        const root4 = await renderView('settings');
+        const root4 = await renderView('settings', { section: 'about' });
         fireClick(findButton(root4, '检查更新'));
         await tick(80);
         const action4 = byClass(root4, 'update-check')[0];
@@ -1859,6 +1882,86 @@ export async function run() {
       await tick(320);
     };
 
+    await checkAsync('food 连选两项后继续搜索再关闭，餐次、克数和未保存的清单保持不变', async () => {
+      const before = (await store.daySummary(today)).meals.length;
+      const sheet = await openPickSheetForTest();
+      for (const [name, grams] of [['米饭', 150], ['鸡蛋', 50]]) {
+        await typeSearch(sheet, name);
+        const row = byClass(sheet, 'pick-item').find(n => pickRowName(n) === name);
+        assert.ok(row, name + ' 未匹配');
+        fireClick(row);
+        const field = byClass(sheet, 'portion-detail')[0].walk().find(n => n.tagName === 'input');
+        field.value = String(grams);
+        fireInput(field);
+        fireClick(findButton(sheet, '加入并继续'));
+      }
+      const review = byClass(sheet, 'basket-review')[0];
+      assert.ok(review.textOf().includes('2 项'));
+      fireClick(review);
+      await tick(180);
+      const draft = lastSheet();
+      draft.walk().find(n => n.tagName === 'select').value = 'dinner';
+      fireClick(findButton(draft, '继续添加'));
+      await tick(160);
+      fireClick(findButton(lastSheet(), '×'));
+      await tick(180);
+      const restored = lastSheet();
+      assert.ok(restored.textOf().includes('米饭') && restored.textOf().includes('鸡蛋'));
+      assert.equal(restored.walk().find(n => n.tagName === 'input').value, '150');
+      assert.equal(restored.walk().find(n => n.tagName === 'select').value, 'dinner');
+      fireClick(findButton(restored, '×'));
+      await tick(90);
+      assert.equal((await store.daySummary(today)).meals.length, before);
+    });
+
+    await checkAsync('food 搜索缺项：点按才估算，确认份量后保存，同名复用不再请求', async () => {
+      const previousFetch = globalThis.fetch;
+      const settings = await store.getSettings();
+      let calls = 0, saved;
+      const name = '测试专用无馅大饼甲乙';
+      try {
+        globalThis.fetch = async () => {
+          calls++;
+          const per100g = { kcal: 260, carb: 50, protein: 9, fat: 3, sodium: 270 };
+          return { ok: true, text: async () => JSON.stringify({ choices: [{ message: { content: JSON.stringify({ per100g }) } }] }) };
+        };
+        await store.saveSettings({ apiKey: 'test-only' });
+        const sheet = await openPickSheetForTest();
+        await typeSearch(sheet, name);
+        assert.equal(calls, 0);
+        fireClick(findButton(sheet, 'AI 估算营养'));
+        await tick(100);
+        assert.equal(calls, 1);
+        const grams = sheet.walk().find(n => n.tagName === 'input' && (n.type === 'number' || n.attributes.type === 'number'));
+        grams.value = '150';
+        fireInput(grams);
+        assert.ok(sheet.textOf().includes('390 kcal'));
+        fireClick(findButton(sheet, '加入清单'));
+        await tick(160);
+        const draft = dom.body.childNodes.find(n => n.className === 'sheet-backdrop' && n.textOf().includes('确认食物'));
+        assert.ok(draft.textOf().includes('AI 估算'));
+        fireClick(findButton(draft, '保存到当日'));
+        await tick(300);
+        saved = (await store.daySummary(today)).meals.find(m => m.items.some(item => item.name === name));
+        assert.ok(saved.items[0].aiEstimated);
+        assert.equal(saved.items[0].kcal, 390);
+        assert.equal(saved.items[0].sodium, 405);
+        assert.equal(saved.items[0].fiber, undefined);
+        const again = await openPickSheetForTest();
+        await typeSearch(again, name);
+        const reuse = again.walk().find(n => n.tagName === 'button' && n.textOf().includes('用上次的估算'));
+        fireClick(reuse);
+        assert.ok(again.textOf().includes('390 kcal'));
+        assert.equal(calls, 1);
+        fireClick(findButton(again, '×'));
+        await tick(80);
+      } finally {
+        globalThis.fetch = previousFetch;
+        await store.saveSettings(settings);
+        if (saved) await store.deleteMeal(saved.id);
+      }
+    });
+
     await checkAsync('food 手动添加层：搜索时最近吃过的食物排在前面（boost）', async () => {
       const foodsMod = await import('../js/foods.js');
       const foodView = await import('../views/food.js');
@@ -1969,25 +2072,23 @@ export async function run() {
       const root = await renderView('dashboard');
       const text = nodeText(root);
 
-      // ① 三块的**标题**（card__title）一个都不许剩 —— 「标题留着、内容没了」是最典型的孤立标题
+      // ① B03 卡片骨架：3 张主卡（热量 / 宏量营养素与目标 / 近 7 日趋势）+ 3 个只读摘要小卡（体重 / 饮水 / 运动），无今日餐次与孤立标题
       const titles = cardTitlesOf(root);
       for (const banished of ['饮水', '运动', '今日餐次']) {
         assert.ok(!titles.includes(banished), '今日页仍有一张标题为「' + banished + '」的卡：' + titles.join(' | '));
       }
-      // 卡片总数与标题清单双向钉住：多一张少一张都会在这里红
-      assert.deepEqual(titles, ['热量', '宏量营养素', '每日目标', '体重'],
-        '今日页卡片清单变了（用户要求的骨架：热量 / 宏量营养素 / 每日目标 / 体重）：' + titles.join(' | '));
+      assert.deepEqual(titles, ['热量', '宏量营养素与目标', '近 7 日趋势'],
+        '今日页主卡片清单变了（B03 骨架：热量 / 宏量营养素与目标 / 近 7 日趋势）：' + titles.join(' | '));
+      const miniIds = byClass(root, 'dash-mini-card').map((n) => n.getAttribute('data-card-id'));
+      assert.deepEqual(miniIds, ['weight', 'water', 'training'], '只读摘要条应包含体重 / 饮水 / 运动：' + miniIds.join(','));
 
-      // ② 三块的**特征文案与控件**也不许剩（标题删了但正文漏出来 = 同一种不合格）
-      for (const gone of ['今日餐次', '去饮水页', '+250 ml', '水 1000', '去记录']) {
+      // ② 写入口与旧餐次特征仍不许出现在今日页（饮水 1000 ml 只读摘要卡允许展示）
+      for (const gone of ['今日餐次', '去饮水页', '+250 ml', '去记录']) {
         assert.ok(!text.includes(gone), '今日页仍出现「' + gone + '」：' + text.slice(0, 300));
       }
       assert.equal(byClass(root, 'meal-fold').length, 0, '今日页仍有一个折叠行（今日餐次的折叠开关）');
       const recordBtns = root.walk().filter((n) => n.tagName === 'button' && n.textOf() === '记录');
-      assert.equal(recordBtns.length, 1, '「记录」按钮应只剩体重卡的一个，实测 ' + recordBtns.length);
-      const recordCard = recordBtns[0].parentNode;
-      assert.ok(String(recordCard.textOf()).startsWith('体重') || recordCard.textOf().includes('体重'),
-        '剩下的「记录」按钮不在体重卡里（运动卡的记录虽然删了，但按钮被挪到了别处）：' + recordCard.textOf().slice(0, 120));
+      assert.equal(recordBtns.length, 0, '首页保持只读，不应出现直接写入口按钮「记录」，实测 ' + recordBtns.length);
 
       // ③ 没有孤立标题：每张卡都有正文，每个标题都不落单
       for (const card of byClass(root, 'card')) {
@@ -2136,9 +2237,10 @@ export async function run() {
       assert.ok(event.defaultPrevented, '无 Key 时没有阻止打开文件选择器');
       await tick(80);
 
-      const sheet = dom.body.childNodes.find((n) => n.className === 'sheet-backdrop' && n.textOf().includes('还没配置 API Key'));
+      const sheet = dom.body.childNodes.find((n) => n.className === 'sheet-backdrop' && n.textOf().includes('还没配置识别服务'));
       assert.ok(sheet, '无 Key 时没有弹出引导');
-      assert.ok(sheet.textOf().includes('去设置页填写'), '引导里缺少「去设置页填写」');
+      assert.ok(sheet.textOf().includes('去配置识别'), '引导里缺少「去配置识别」');
+      assert.ok(sheet.textOf().includes('先手动添加'), '引导里缺少「先手动添加」');
       assert.equal(fetchCalls, 0, '无 Key 时不应发出任何网络请求');
 
       const cancel = findButton(sheet, '取消');
@@ -2742,11 +2844,12 @@ await checkAsync('作息偏移：默认餐次按偏移整体后移，10:30 不�
       }
     });
 
-    await checkAsync('dashboard 宏量营养素显示膳食纤维：只报摄取量、不设每日目标', async () => {
+    await checkAsync('dashboard 宏量营养素显示膳食纤维：按不少于语义展示进度且不误标「已超」', async () => {
       clearCaseOverlays();
       const extra = { name: '今日页纤维项', grams: 100, kcal: 100, carb: 10, protein: 5, fat: 3, fiber: 7.3 };
       const mealId = await store.logMeal({ date: today, slot: 'dinner', source: 'manual', items: [extra] });
       try {
+        const t = await store.currentDailyTargets();
         const summary = await store.daySummary(today);
         const all = [];
         for (const meal of summary.meals) for (const item of (Array.isArray(meal.items) ? meal.items : [])) all.push(item);
@@ -2754,10 +2857,12 @@ await checkAsync('作息偏移：默认餐次按偏移整体后移，10:30 不�
         const dash = await renderView('dashboard');
         const row = byClass(dash, 'macro').find((n) => n.textOf().includes('膳食纤维'));
         assert.ok(row, '今日页宏量营养素里没有膳食纤维');
-        assert.ok(row.textOf().includes(expect.toFixed(1) + ' g'), '今日页纤维值不对：' + row.textOf());
+        const fiberRounded = Math.round(Number(t.fiber.g) * 10) / 10;
+        const fiberTargetText = Number.isInteger(fiberRounded) ? String(fiberRounded) : fiberRounded.toFixed(1);
+        assert.ok(row.textOf().includes(expect.toFixed(1) + ' / ' + fiberTargetText + ' g'), '今日页纤维值不对：' + row.textOf());
         assert.ok(row.textOf().includes('部分食物无数据'), '缺数据的条数没有标注：' + row.textOf());
-        assert.equal(byClass(row, 'bar').length, 0, '纤维不该有进度条（用户决策：不设每日目标）');
-        assert.ok(!row.textOf().includes('/'), '纤维不该出现「/ 目标」：' + row.textOf());
+        assert.equal(byClass(row, 'bar').length, 1, 'B03 合并目标卡中纤维应有下限型进度条');
+        assert.ok(!row.textOf().includes('已超'), '纤维是下限型目标，不应写成「已超」：' + row.textOf());
       } finally {
         await store.deleteMeal(mealId);
       }
@@ -2772,7 +2877,8 @@ await checkAsync('作息偏移：默认餐次按偏移整体后移，10:30 不�
       const r = Math.round(Number(n) * 10) / 10;
       return Number.isInteger(r) ? String(r) : r.toFixed(1);
     };
-    const targetCardOf = (root) => byClass(root, 'card').find((n) => n.textOf().includes('每日目标')) || null;
+    // B03 已将「每日目标」合并进「宏量营养素与目标」卡的 <details> 折叠区。
+    const targetCardOf = (root) => byClass(root, 'card').find((n) => n.textOf().includes('宏量营养素与目标')) || null;
     const targetRowOf = (card, label) => byClass(card, 'target-row').find((n) => n.textOf().includes(label)) || null;
     const mealCardOf = (root, name) => byClass(root, 'card').find((c) => {
       const text = c.textOf();
@@ -2824,10 +2930,10 @@ await checkAsync('作息偏移：默认餐次按偏移整体后移，10:30 不�
         const sodiumRow = byClass(card, 'macro').find((n) => n.textOf().includes('钠')) || null;
         assert.ok(fiberRow, '宏量营养素卡里没有膳食纤维行：' + card.textOf().slice(0, 300));
         assert.ok(sodiumRow, '宏量营养素卡里没有钠行：' + card.textOf().slice(0, 300));
-        assert.equal(byClass(fiberRow, 'bar').length, 0, '纤维不该有进度条（用户决策：不设每日目标）');
+        assert.equal(byClass(fiberRow, 'bar').length, 1, 'B03 合并目标卡里纤维应有下限进度条');
         assert.equal(byClass(sodiumRow, 'bar').length, 1, '钠没有进度条：' + sodiumRow.textOf());
-        assert.ok(fiberRow.textOf().includes(fiberValue.toFixed(1) + ' g'),
-          '纤维读数不对，期望 ' + fiberValue.toFixed(1) + ' g：' + fiberRow.textOf());
+        assert.ok(fiberRow.textOf().includes(fiberValue.toFixed(1) + ' / ' + gramsText(t.fiber.g) + ' g'),
+          '纤维读数不对，期望 ' + fiberValue.toFixed(1) + ' / ' + gramsText(t.fiber.g) + ' g：' + fiberRow.textOf());
         assert.ok(sodiumRow.textOf().includes(sodiumValue.toFixed(1) + ' / ' + gramsText(t.sodium.mg) + ' mg'),
           '钠进度读数不对，期望 ' + sodiumValue.toFixed(1) + ' / ' + gramsText(t.sodium.mg) + ' mg：' + sodiumRow.textOf());
 
@@ -2837,14 +2943,14 @@ await checkAsync('作息偏移：默认餐次按偏移整体后移，10:30 不�
         assert.ok(sodiumText.includes('上限'), '钠超上限的文案没有说明它是上限型目标：' + sodiumText);
         assert.ok(!sodiumText.includes('达标'), '钠超上限时不该出现「达标」：' + sodiumText);
         assert.equal(byClass(sodiumRow, 'bar__fill')[0].style.background, 'var(--warn)', '钠超上限时进度条没有换成警示色');
-        // 纤维是「不少于」型：只报摄取量，不写成「已超」也不出现「/ 目标」
+        // 纤维是「不少于」型：不写成「已超」
         assert.ok(!fiberRow.textOf().includes('已超'), '纤维没到目标却被写成「已超」：' + fiberRow.textOf());
-        assert.ok(!fiberRow.textOf().includes('/'), '纤维不该出现「/ 目标」：' + fiberRow.textOf());
 
-        // 钠已不在「每日目标」卡里（同屏两处同一个读数会互相打架）
+        // 钠在合并卡中只出现一行，不重复写入 <details> 目标明细
         const tCard = targetCardOf(dash);
-        assert.ok(tCard, '今日页没有「每日目标」卡');
-        assert.equal(targetRowOf(tCard, '钠'), null, '钠仍留在「每日目标」卡里：' + tCard.textOf().slice(0, 300));
+        assert.ok(tCard, '今日页没有「宏量营养素与目标」卡');
+        const details = tCard.walk().find((n) => n.tagName === 'details');
+        assert.ok(details && !details.textOf().includes('钠'), '钠不应在 <details> 目标明细中重复出现：' + (details ? details.textOf() : ''));
       } finally {
         await store.deleteMeal(mealId);
       }
@@ -4636,8 +4742,8 @@ await checkAsync('作息偏移：默认餐次按偏移整体后移，10:30 不�
       assert.ok(root.childNodes.length > 0, '空数据时根节点没有子元素');
       assertNoLeak(text, 'dashboard(空)');
       // 用户决策（结构变更）：今日页不再有餐次块，所以「今天还没有饮食记录」这条空态引导随块一起消失；
-      // 空数据下今日页该有的是体重空态 + 页面骨架 + 宏量营养素卡（钠照常存在，只是说「暂无数据」）。
-      for (const needle of ['还没有体重记录', '今日总览', '宏量营养素', '钠']) {
+      // 空数据下今日页该有体重「未记录」+ 页面骨架 + 宏量营养素与目标卡（钠照常存在，只是说「暂无数据」）。
+      for (const needle of ['未记录', '今日总览', '宏量营养素与目标', '钠']) {
         assert.ok(text.includes(needle), `空状态缺少「${needle}」`);
       }
       assert.ok(!text.includes('今日餐次'), '空数据下今日页仍留着「今日餐次」标题：' + text.slice(0, 240));
@@ -5278,18 +5384,18 @@ await checkAsync('作息偏移：默认餐次按偏移整体后移，10:30 不�
         win.HMS.navigate = (hash) => { navigated.push(hash); };
         try {
           const root = await renderView('settings');
-          const entry = byClass(root, 'account-entry')[0];
+          const entry = root.walk().find((n) => n.tagName === 'button' && n.getAttribute('data-section') === 'account');
           assert.ok(entry, '设置页没有账号入口');
           assert.ok(entry.textOf().includes('账号'), '入口缺少「账号」字样');
           assert.ok(entry.textOf().includes('家里'), '入口右侧没有显示当前账号名：' + entry.textOf());
           fireClick(entry);
           assert.deepEqual(navigated, ['#/account'], '账号入口没有跳到 #/account');
 
-          // 原有内容一条都不能少（这行入口不能挤掉老断言）
+          // B07 一级菜单 7 个分项齐全
           const text = nodeText(root);
           assertNoLeak(text, 'settings(账号入口)');
-          for (const needle of ['个人档案', '每日目标', '视觉识别', '导出 JSON', '清空所有健康数据']) {
-            assert.ok(text.includes(needle), '设置页原有内容丢了：' + needle);
+          for (const needle of ['账号与同步', '个人档案', '目标与作息', '识别设置', '外观', '数据与备份', '关于']) {
+            assert.ok(text.includes(needle), '设置一级菜单分项丢了：' + needle);
           }
         } finally {
           win.HMS.navigate = previousNavigate;
@@ -6658,8 +6764,10 @@ await checkAsync('作息偏移：默认餐次按偏移整体后移，10:30 不�
           const renderedButtons = root.walk().filter((n) => n.tagName === 'button').map((n) => n.textOf());
           const plusOutside = renderedButtons.filter((label) => label.includes('+250'));
           assert.equal(plusOutside.length, 0, '今日页仍渲染着「+250 ml」快捷按钮（饮水块没删干净）：' + renderedButtons.join(' | '));
-          const toWater = renderedButtons.filter((label) => label.includes('饮水'));
-          assert.equal(toWater.length, 0, '今日页仍渲染着「去饮水页」按钮（饮水块没删干净）：' + renderedButtons.join(' | '));
+          const toWaterBtn = renderedButtons.filter((label) => label.includes('去饮水页'));
+          assert.equal(toWaterBtn.length, 0, '今日页仍渲染着「去饮水页」按钮（旧饮水块没删干净）：' + renderedButtons.join(' | '));
+          const miniWater = root.walk().find((n) => n.tagName === 'button' && n.getAttribute('data-card-id') === 'water');
+          assert.ok(miniWater, 'B03 只读饮水摘要跳转卡缺失');
           assert.equal(byClass(root, 'card').filter((n) => n.textOf().startsWith('饮水')).length, 0, '今日页仍有一张标题为「饮水」的卡');
           await tick(200);
           assert.equal(await store.getWater(today), 400, '今日页渲染/点击过程中私自改了水量');
@@ -6925,11 +7033,12 @@ await checkAsync('作息偏移：默认餐次按偏移整体后移，10:30 不�
             assert.ok(String(root.className).split(/\s+/).includes('hms-motion'), '动效开启时今日页没有打开动效作用域');
             assert.ok(text.includes(String(intake)), '动效开启后今日页读到的不是终值：' + text.slice(0, 200));
             const entered = byClass(root, 'hms-enter');
-            // 用户决策（结构变更）：今日页从 7 张卡减到 4 张（饮水 / 运动 / 今日餐次三块移除），
-            // 所以错峰入场的下限从 5 张改成「正好是本页剩的卡片数」—— 比原来更严，不是放宽。
+            // B03：3 张 .card（热量 / 宏量营养素与目标 / 近 7 日趋势）+ 3 个只读摘要小卡（体重 / 饮水 / 运动）= 6 块错峰入场。
             const pageCards = byClass(root, 'card');
-            assert.equal(pageCards.length, 4, '今日页卡片数应为 4（热量 / 宏量营养素 / 每日目标 / 体重），实测 ' + pageCards.length);
-            assert.equal(entered.length, pageCards.length, '今日页卡片没有全部错峰入场，实测 ' + entered.length + ' 张 / ' + pageCards.length + ' 张');
+            const miniCards = byClass(root, 'dash-mini-card');
+            assert.equal(pageCards.length, 3, '今日页主卡片数应为 3（热量 / 宏量营养素与目标 / 近 7 日趋势），实测 ' + pageCards.length);
+            assert.equal(miniCards.length, 3, '今日页摘要小卡数应为 3（体重 / 饮水 / 运动），实测 ' + miniCards.length);
+            assert.equal(entered.length, pageCards.length + miniCards.length, '今日页卡片没有全部错峰入场，实测 ' + entered.length + ' / ' + (pageCards.length + miniCards.length));
             const delays = entered.map(delayOf);
             assert.deepEqual(delays, entered.map((_, i) => i * 40), '入场延迟不是逐项递增：' + delays.join(','));
           });
@@ -7407,8 +7516,8 @@ await checkAsync('作息偏移：默认餐次按偏移整体后移，10:30 不�
         ['brand', '#7b6cf6'],
         ['brand-2', '#6857e8'],
         ['brand-soft', '#ede9fe'],
-        ['bg-top', '#f0ebff'],
-        ['bg-bottom', '#e9e5fb'],
+        ['bg-top', '#f6f5fc'],
+        ['bg-bottom', '#efeff7'],
         ['ok', '#22c55e'],
         ['warn', '#f59e0b'],
         ['line', '#f0eef8'],
@@ -7442,27 +7551,27 @@ await checkAsync('作息偏移：默认餐次按偏移整体后移，10:30 不�
       assert.notEqual(dim, '#9ca3af', '--text-dim 退回了 #9CA3AF（白卡上只有 2.5:1，低于 4.5:1 的门槛）');
     });
 
-    await checkAsync('视觉体系：今日页根节点挂上双列网格，4 张卡仍是 .card（2 张整行 + 2 张半宽）', async () => {
+    await checkAsync('视觉体系：今日页根节点挂上双列网格，3 张整行主卡 + 3 个只读摘要小卡', async () => {
       await withStorage(async () => {
         clearOverlays();
         await accountsMod.ensureDefaultAccount();
         const root = await renderView('dashboard');
         assert.ok(clsOf(root).includes('dash-grid'), '今日页根节点没有挂 .dash-grid：双列网格不会生效');
         const cards = byClass(root, 'card');
-        assert.equal(cards.length, 4, '今日页 .card 数量变了（既有类名不许改）：' + cards.length);
-        assert.equal(byClass(root, 'card--span2').length, 2, '整行铺满的卡片不是 2 张（热量 / 宏量营养素）');
-        assert.equal(byClass(root, 'card--half').length, 2, '半宽并排的卡片不是 2 张（每日目标 / 体重）');
+        assert.equal(cards.length, 3, '今日页 .card 数量变了：' + cards.length);
+        assert.equal(byClass(root, 'card--span2').length, 4, '整行铺满的元素应为 4（3 张主卡 + 1 条摘要条）');
+        assert.equal(byClass(root, 'dash-mini-card').length, 3, '摘要条内小卡数不是 3（体重 / 饮水 / 运动）');
         assert.equal(cards.filter((c) => clsOf(c).includes('dash-grid')).length, 0, '网格类挂错了节点：它只能挂在页面根节点上');
       });
     });
 
-    await checkAsync('视觉体系回归：今日页卡片结构未变（卡是页面直接子节点、card__head 是卡的直接子节点）', async () => {
+    await checkAsync('视觉体系回归：今日页卡片结构未变（主卡是页面直接子节点、card__head 是卡的直接子节点）', async () => {
       await withStorage(async () => {
         clearOverlays();
         await accountsMod.ensureDefaultAccount();
         const root = await renderView('dashboard');
         const directCards = (root.childNodes || []).filter((n) => n && clsOf(n).includes('card'));
-        assert.equal(directCards.length, 4, '卡片不再是页面根节点的直接子节点（加网格不许搬节点）：' + directCards.length);
+        assert.equal(directCards.length, 3, '主卡片不再是页面根节点的直接子节点：' + directCards.length);
         for (const card of directCards) {
           const head = (card.childNodes || []).find((n) => n && clsOf(n).includes('card__head'));
           assert.ok(head, '有卡片丢了直接子节点 .card__head：' + card.textOf().slice(0, 60));
@@ -7591,18 +7700,18 @@ await checkAsync('作息偏移：默认餐次按偏移整体后移，10:30 不�
       assert.ok(appText.includes("'page fade-in hms-page-enter'"), 'app.js 的页面容器类名被改了（过渡与样式都依赖它）');
     });
 
-    await checkAsync('视觉体系：设置页换成「分组白卡 + 图标行 + 右箭头」（卡片仍叫 .card）', async () => {
+    await checkAsync('视觉体系：设置页二级菜单 + 子页分组白卡（卡片仍叫 .card）', async () => {
       await withStorage(async () => {
         clearOverlays();
         await accountsMod.ensureDefaultAccount();
-        const root = await renderView('settings');
-        assert.ok(byClass(root, 'set-group').length >= 3, '设置页没有分组白卡（.set-group）：' + byClass(root, 'set-group').length);
-        assert.ok(byClass(root, 'set-row').length >= 2, '设置页没有图标行（.set-row）：' + byClass(root, 'set-row').length);
-        assert.ok(byClass(root, 'set-row--link').length >= 1, '设置页没有带右箭头的行（.set-row--link）');
-        assert.ok(byClass(root, 'card').length >= 5, '设置页卡片丢了 .card：' + byClass(root, 'card').length);
-        const row = byClass(root, 'set-row')[0];
-        assert.equal(row.textOf().includes(String.fromCharCode(8250)), false, '.set-row 里被塞进了字面箭头（应由 ::after 画）');
-        // 设置页 render 里有一条不 await 的 refreshTargets()：等它结算完再离开，别把异步链留到套件收尾之后。
+        const menuRoot = await renderView('settings');
+        assert.equal(byClass(menuRoot, 'settings-menu').length, 1, '设置一级页缺少 .settings-menu');
+        assert.equal(byClass(menuRoot, 'settings-menu__item').length, 7, '设置一级页分项数不是 7');
+        const visionRoot = await renderView('settings', { section: 'vision' });
+        const dataRoot = await renderView('settings', { section: 'data' });
+        const aboutRoot = await renderView('settings', { section: 'about' });
+        assert.ok(byClass(visionRoot, 'set-group').length + byClass(dataRoot, 'set-group').length + byClass(aboutRoot, 'set-group').length >= 3, '设置子页缺少分组白卡（.set-group）');
+        assert.ok(byClass(visionRoot, 'set-row').length >= 2, '识别子页缺少 .set-row');
         await tick(200);
       });
     });
@@ -7638,10 +7747,13 @@ await checkAsync('作息偏移：默认餐次按偏移整体后移，10:30 不�
             const root = await renderView('settings');
             assert.ok(classListOf(root).includes('hms-motion'), '设置页没有打开动效作用域（按钮就没有点击手感）');
             const entered = byClass(root, 'hms-enter');
-            assert.ok(entered.length >= 5, '设置页卡片没有错峰入场，实测 ' + entered.length + ' 张');
+            assert.equal(entered.length, 1, '设置一级菜单卡没有入场，实测 ' + entered.length + ' 张');
             const text = nodeText(root);
             assert.ok(text.includes('个人档案') && text.includes('关于'), '前置：设置页没渲染出来');
             assertNoLeak(text, 'settings(动效第二批)');
+            const visionSub = await renderView('settings', { section: 'vision' });
+            assert.ok(classListOf(visionSub).includes('hms-motion'), '设置子页没有打开动效作用域');
+            assert.ok(byClass(visionSub, 'hms-enter').length >= 2, '设置识别子页卡片没有错峰入场');
           });
         } finally {
           frames.restore();
@@ -8136,7 +8248,7 @@ await checkAsync('作息偏移：默认餐次按偏移整体后移，10:30 不�
         clearOverlays();
         // 前置：用户之前点过「不再提示」，现在界面上必须还有入口能把它打开。
         await store.saveVisionPrefs({ refHint: false });
-        const root = await renderView('settings');
+        const root = await renderView('settings', { section: 'vision' });
         let text = nodeText(root);
         assert.ok(text.includes('识别偏好'), '设置页没有「识别偏好」区：' + text.slice(0, 220));
         assert.ok(text.includes('参照物提示'), '「识别偏好」区没有参照物提示那一行：' + text.slice(0, 220));
@@ -8172,7 +8284,7 @@ await checkAsync('作息偏移：默认餐次按偏移整体后移，10:30 不�
       await withVisionMeta(async () => {
         clearOverlays();
         await store.saveFoodCorrections([]);
-        let root = await renderView('settings');
+        let root = await renderView('settings', { section: 'vision' });
         assert.ok(nodeText(root).includes('已完成 0 条纠正'), '没有记录时条数读数不对：' + nodeText(root).slice(0, 260));
         const idleBtn = clearCorrectionsButton(root);
         assert.ok(idleBtn, '「识别偏好」区没有「清空纠正记录」按钮');
@@ -8183,7 +8295,7 @@ await checkAsync('作息偏移：默认餐次按偏移整体后移，10:30 不�
         await store.rememberFoodCorrection({ from: '鸡蛋', to: '鸭蛋' });
         await store.rememberFoodCorrection({ from: '豆腐', to: '豆干' });
         assert.equal((await store.getFoodCorrections()).length, 3, '前置：库里应有 3 条纠正');
-        root = await renderView('settings');
+        root = await renderView('settings', { section: 'vision' });
         assert.ok(nodeText(root).includes('已完成 3 条纠正'), '3 条纠正时读数不对：' + nodeText(root).slice(0, 260));
         const btn = clearCorrectionsButton(root);
         assert.equal(btn.disabled, false, '有 3 条纠正时「清空纠正记录」仍然置灰');
@@ -8222,7 +8334,7 @@ await checkAsync('作息偏移：默认餐次按偏移整体后移，10:30 不�
         clearOverlays();
         await db.setMeta('visionPrefs', 'oops');
         await db.setMeta('foodCorrections', { from: '米饭', to: '蛋炒饭' }); // 对象不是数组：整表丢掉
-        const root = await renderView('settings');
+        const root = await renderView('settings', { section: 'vision' });
         const text = nodeText(root);
         assert.ok(text.includes('当前：开'), '脏 visionPrefs 没有回落默认「开」：' + text.slice(0, 260));
         assert.ok(text.includes('已完成 0 条纠正'), '脏 foodCorrections 没有回落 0 条：' + text.slice(0, 260));
@@ -8298,7 +8410,7 @@ await checkAsync('作息偏移：默认餐次按偏移整体后移，10:30 不�
     };
     let gymCase = 0;
 
-    await checkAsync('健身：路由 #/gym 可达（ROUTES 有 gym、TAB_ROUTES 第 6 项、refresh() 渲染出健身页）', async () => {
+    await checkAsync('健身：路由 #/gym 深链接可达（ROUTES 有 gym、TAB_ROUTES 为 5 项且训练在第 4 项、refresh() 打开动作库）', async () => {
       const previousStorage = globalThis.localStorage;
       globalThis.localStorage = gymMakeStorage();
       const view = new dom.FakeNode('div');
@@ -8309,12 +8421,12 @@ await checkAsync('作息偏移：默认餐次按偏移整体后移，10:30 不�
       try {
         const app = await import('../app.js?gymCase=' + (gymCase += 1));
         assert.equal(typeof app.ROUTES.gym, 'function', 'ROUTES 里没有 gym 路由');
-        assert.equal(app.TAB_ROUTES.length, 6, 'TAB_ROUTES 不是 6 项：' + app.TAB_ROUTES.join(','));
-        assert.equal(app.TAB_ROUTES[4], 'gym', '健身不在第 5 个 tab 位：' + app.TAB_ROUTES.join(','));
+        assert.equal(app.TAB_ROUTES.length, 5, 'TAB_ROUTES 不是 5 项：' + app.TAB_ROUTES.join(','));
+        assert.equal(app.TAB_ROUTES[3], 'training', '训练不在第 4 个 tab 位：' + app.TAB_ROUTES.join(','));
         await app.refresh();
         await tick(60);
         const text = nodeText(view);
-        assert.ok(text.includes('健身'), 'refresh() 没有渲染出健身页：' + text.slice(0, 120));
+        assert.ok(text.includes('动作库') && text.includes('健身'), 'refresh() 没有渲染出训练动作库：' + text.slice(0, 120));
         assert.ok(gymItems(view).length >= 1, '健身页没有动作条目');
         assert.equal(byClass(view, 'gym-seg').length, 1, '健身页没有动作 / 器械切换');
       } finally {
@@ -8325,15 +8437,14 @@ await checkAsync('作息偏移：默认餐次按偏移整体后移，10:30 不�
       }
     });
 
-    await checkAsync('健身：底部 6 个 Tab（index.html 里 6 个 .tab，健身指向 #/gym 且图标 aria-hidden）', async () => {
+    await checkAsync('健身：底部 5 个 Tab（index.html 里 5 个 .tab，训练指向 #/training 且图标 aria-hidden）', async () => {
       const tabs = [...gymHtml.matchAll(/<a class="tab" href="([^"]+)" data-route="([^"]*)"/g)].map((m) => ({ href: m[1], route: m[2] }));
-      assert.equal(tabs.length, 6, 'index.html 里的 tab 数量不是 6：' + JSON.stringify(tabs));
-      const gymTab = tabs.find((t) => t.route === 'gym');
-      assert.ok(gymTab, '底部 tab 里没有 gym 入口：' + JSON.stringify(tabs));
-      assert.equal(gymTab.href, '#/gym', '健身 tab 的 href 不对：' + gymTab.href);
-      // 每个 tab 都要有 aria-hidden 的 svg + 一行标签（第 6 项也不例外）
+      assert.equal(tabs.length, 5, 'index.html 里的 tab 数量不是 5：' + JSON.stringify(tabs));
+      const trainingTab = tabs.find((t) => t.route === 'training');
+      assert.ok(trainingTab, '底部 tab 里没有 training 入口：' + JSON.stringify(tabs));
+      assert.equal(trainingTab.href, '#/training', '训练 tab 的 href 不对：' + trainingTab.href);
       const blocks = gymHtml.split('<a class="tab"').slice(1);
-      assert.equal(blocks.length, 6, 'tab 节点数不对：' + blocks.length);
+      assert.equal(blocks.length, 5, 'tab 节点数不对：' + blocks.length);
       for (const block of blocks) {
         assert.ok(block.includes('aria-hidden="true"'), 'tab 图标没有 aria-hidden：' + block.slice(0, 80));
         assert.ok(/<span>[^<]+<\/span>/.test(block), 'tab 没有文字标签：' + block.slice(0, 80));
@@ -8390,6 +8501,45 @@ await checkAsync('作息偏移：默认餐次按偏移整体后移，10:30 不�
       fireInput(input);
       assert.equal(gymItems(root).length, 0, '无结果时不该还有条目');
       assert.ok(nodeText(root).includes('没有匹配的动作'), '无结果时没有空状态：' + nodeText(root).slice(0, 200));
+    });
+
+    await checkAsync('健身：区分热门与全部、无冗余只看演示、支持器械搜索与清空筛选', async () => {
+      gymCloseSheets();
+      const root = await renderView('gym');
+      assert.equal(gymButton(root, '只看演示'), null, '全部动作已有演示时不应再显示「只看演示」筛选');
+      const featuredBtn = gymButton(root, '热门 (10)');
+      const allBtn = gymButton(root, '全部 (' + gymData.EXERCISES.length + ')');
+      assert.ok(featuredBtn && allBtn, '缺少热门/全部切换按钮');
+      assert.equal(gymItems(root).length, 10, '默认热门 10 个');
+      fireClick(allBtn);
+      assert.equal(gymItems(root).length, gymData.EXERCISES.length, '全部应显示 57 个动作');
+      assert.equal(byClass(root, 'gym-demo-label').length, gymData.EXERCISES.length, '每个动作应有播放入口标识');
+      fireClick(gymButton(root, '胸'));
+      assert.equal(gymItems(root).length, gymData.exercisesByGroup('胸').length);
+      const input = root.walk().find(n => n.tagName === 'input');
+      input.value = '俯卧撑';
+      fireInput(input);
+      assert.equal(gymItems(root).length, 2);
+      assert.ok(gymNamed(root, '跪姿俯卧撑'));
+      gymHit(root, '俯卧撑');
+      assert.equal(byClass(gymSheet(), 'gym-player').length, 0);
+      assert.ok(gymSheet().textOf().includes(gymData.exerciseById('push-up').cues[0]));
+      gymCloseSheets();
+      // 器械搜索（「龙门架」可匹配绳索动作）与清空筛选
+      fireClick(gymButton(root, '清空筛选'));
+      assert.equal(gymItems(root).length, gymData.EXERCISES.length, '清空筛选后在「全部」下应恢复 57 个');
+      input.value = '龙门架';
+      fireInput(input);
+      assert.ok(gymItems(root).length >= 1, '按器械别名「龙门架」搜索应命中绳索动作');
+      input.value = '卧推';
+      fireInput(input);
+      assert.ok(gymItems(root).length >= 3);
+      assert.ok(gymNamed(root, '杠铃卧推'));
+      assert.ok(gymNamed(root, '哑铃卧推'));
+      fireClick(featuredBtn);
+      input.value = '';
+      fireInput(input);
+      assert.equal(gymItems(root).length, 10, '切回热门应恢复 10 个');
     });
 
     await checkAsync('健身：点动作条目 → openSheet 弹层（不换路由），要领/常见错误/呼吸节奏/替代动作都在', async () => {
@@ -8512,11 +8662,11 @@ await checkAsync('作息偏移：默认餐次按偏移整体后移，10:30 不�
         assert.ok(gymMod.EQUIPMENT_ART_KEYS.includes(category), '器械分类没有专属示意图：' + category + '（现有 ' + gymMod.EQUIPMENT_ART_KEYS.join(',') + '）');
       }
       const root = await renderView('gym');
-      const icons = byAttrClass(root, 'gym-icon');
-      assert.equal(icons.length, 10, '热门列表里应有 10 张示意图，实际 ' + icons.length);
+      const icons = byAttrClass(root, 'gym-thumb-svg');
+      assert.equal(icons.length, 10, '热门列表里应有 10 张静态 SVG 缩略图，实际 ' + icons.length);
       for (const icon of icons) {
         assert.equal(icon.getAttribute('aria-hidden'), 'true', '列表示意图没有 aria-hidden');
-        assert.equal(icon.getAttribute('viewBox'), '0 0 48 48', '示意图 viewBox 不是 48×48');
+        assert.equal(icon.getAttribute('viewBox'), '0 0 44 44', '缩略图 viewBox 不是 44×44');
         assert.ok(icon.childNodes.length >= 1, '示意图是空的：没有图元');
       }
       // 每个肌群画出来的是不同的图（不是同一个兜底图凑数）
@@ -8535,6 +8685,78 @@ await checkAsync('作息偏移：默认餐次按偏移整体后移，10:30 不�
       assert.ok(gymSource.includes("'aria-hidden': 'true'"), '示意图上没有 aria-hidden');
       assert.ok(gymSource.includes('openSheet'), '详解没有复用 js/ui.js 的 openSheet 弹层');
       assert.equal(/await\s+openSheet/.test(gymSource), false, '弹层 Promise 被 await 了：动画会挡住交互');
+    });
+
+    await checkAsync('周报：上周趋势只含上周，切换最近 30 天后再返回保持周次', async () => {
+      const reports = await import('../views/reports.js');
+      const { weekRangeOf, shiftWeek } = await import('../js/reports.js');
+      const today = nutrition.localDateStr();
+      const last = weekRangeOf(shiftWeek(weekRangeOf(today).start, -1));
+      const root = new dom.FakeNode('div');
+      await reports.render(root);
+      fireClick(findButton(root, '‹ 上一周'));
+      await tick(180);
+      assert.ok(root.textOf().includes(last.start + ' ~ ' + last.end));
+      fireClick(findButton(root, '最近 30 天'));
+      await tick(180);
+      assert.ok(root.textOf().includes(nutrition.daysAgo(29) + ' ~ ' + today));
+      fireClick(findButton(root, '所选周'));
+      await tick(180);
+      assert.ok(root.textOf().includes(last.start + ' ~ ' + last.end));
+    });
+
+    await checkAsync('回归：训练→运动记录连续保存两次不置灰，且今日记录即时刷新', async () => {
+      const trainingView = await import('../views/training.js');
+      const uiMod = await import('../js/ui.js');
+      trainingView.clearTrainingCache();
+      const win = globalThis.window;
+      const previousRefresh = win.HMS.refresh;
+      const today = nutrition.localDateStr();
+      const beforeIds = new Set(((await store.daySummary(today)).exercises || []).map((x) => x.id));
+      const root = new dom.FakeNode('div');
+      win.HMS.refresh = async () => {
+        uiMod.clear(root);
+        await trainingView.render(root, { defaultTab: 'log' });
+      };
+      const addedIds = [];
+      try {
+        await trainingView.render(root, { defaultTab: 'log' });
+        const fillMinutes = (val) => {
+          const input = root.walk().find((n) => n.tagName === 'input'
+            && (n.type === 'number' || n.attributes.type === 'number')
+            && (n.placeholder === '例如 30' || n.attributes.placeholder === '例如 30'));
+          assert.ok(input, '找不到时长输入框');
+          input.value = String(val);
+          fireInput(input);
+        };
+        // 第 1 次记录
+        fillMinutes(20);
+        const btn1 = findButton(root, '保存运动');
+        assert.ok(btn1 && !btn1.disabled, '首次保存前「保存运动」应可点击');
+        fireClick(btn1);
+        await tick(160);
+        let after1 = ((await store.daySummary(today)).exercises || []).filter((x) => !beforeIds.has(x.id));
+        assert.equal(after1.length, 1, '第 1 条运动应已写入');
+
+        // 第 2 次记录：刷新后的「保存运动」不得置灰，且第 1 条已出现在界面上
+        const btn2 = findButton(root, '保存运动');
+        assert.ok(btn2, '保存后找不到「保存运动」按钮');
+        assert.equal(btn2.disabled, false, '第 1 次保存后「保存运动」按钮卡在 disabled');
+        assert.ok(nodeText(root).includes('20 分钟'), '第 1 次保存后运动记录列表没有刷新');
+
+        fillMinutes(35);
+        fireClick(btn2);
+        await tick(160);
+        const after2 = ((await store.daySummary(today)).exercises || []).filter((x) => !beforeIds.has(x.id));
+        assert.equal(after2.length, 2, '第 2 条运动应已写入');
+        for (const row of after2) addedIds.push(row.id);
+        assert.equal(findButton(root, '保存运动').disabled, false, '第 2 次保存后「保存运动」仍应可点击');
+        assert.ok(nodeText(root).includes('35 分钟'), '第 2 次保存后运动记录列表没有刷新');
+      } finally {
+        win.HMS.refresh = previousRefresh;
+        trainingView.clearTrainingCache();
+        for (const id of addedIds) await store.deleteExercise(id).catch(() => {});
+      }
     });
 
   } finally {

@@ -10,18 +10,38 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const rel = (p) => path.relative(ROOT, p).split(path.sep).join('/');
 
+const FOOD_PARTS = ['common', 'portion', 'picker', 'draft', 'meals'].map(name => 'views/food-' + name + '.js');
+const STYLES = ['styles.css', 'components.css', 'pages.css'];
 const MODULES = [
+  ...FOOD_PARTS,
   'app.js',
   'js/nutrition.js',
   'js/pure.js',
   'js/accounts.js',
   'js/sync.js',
+  'js/sync-incremental.js',
+  'js/reminders.js',
   'js/cloud-config.js',
   'js/cloud-api.js',
   'js/cloud-transport.js',
   'js/db.js',
   'js/store.js',
   'js/foods.js',
+  'js/food-parse.js',
+  'js/gym.js',
+  'js/gym-thumb.js',
+  'js/training.js',
+  'js/reports.js',
+  'js/gym-model.js',
+  'js/gym-rig.js',
+  'js/gym-upper.js',
+  'js/gym-arms.js',
+  'js/gym-lower.js',
+  'js/gym-core.js',
+  'js/gym-full.js',
+  'js/gym-poses.js',
+  'js/gym-scene.js',
+  'js/gym-player.js',
   'js/vision.js',
   'js/ui.js',
   'js/update.js',
@@ -29,6 +49,10 @@ const MODULES = [
   'views/weight.js',
   'views/food.js',
   'views/exercise.js',
+  'views/gym.js',
+  'views/training.js',
+  'views/training-plans.js',
+  'views/reports.js',
   'views/water.js',
   'views/settings.js',
   'views/account.js',
@@ -80,8 +104,8 @@ export async function run() {
     }
   }
 
-  // 4. 视图契约：每个 views/*.js 导出 render
-  for (const f of MODULES.filter((x) => x.startsWith('views/'))) {
+  // 4. 页面入口导出 render。饮食模块的组件通过上面的导出检查。
+  for (const f of MODULES.filter((x) => x.startsWith('views/') && !FOOD_PARTS.includes(x))) {
     add(`视图导出 render: ${f}`, (exportsMap[f] ?? new Set()).has('render'), '');
   }
   add('app.js 导出 navigate/refresh', ['navigate', 'refresh'].every((k) => (exportsMap['app.js'] ?? new Set()).has(k)), '');
@@ -99,7 +123,7 @@ export async function run() {
     const disk = p === './' ? '.' : p.replace(/^\.\//, '');
     add(`预缓存存在: ${p}`, existsSync(path.join(ROOT, disk)), '');
   }
-  for (const f of MODULES) {
+  for (const f of [...MODULES, ...STYLES]) {
     const want = './' + f;
     add(`预缓存覆盖: ${f}`, precache.includes(want), precache.includes(want) ? '' : '未预缓存 → 离线会缺依赖');
   }
@@ -124,7 +148,7 @@ export async function run() {
   }
 
   // 8. 绝对路径检查（GitHub Pages 子路径必挂）
-  for (const f of [...MODULES, 'index.html', 'styles.css']) {
+  for (const f of [...MODULES, 'index.html', ...STYLES]) {
     let src = '';
     try { src = await readFile(path.join(ROOT, f), 'utf8'); } catch { continue; }
     const abs = f.endsWith('.html')

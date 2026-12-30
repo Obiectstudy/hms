@@ -5,16 +5,28 @@ export const ROUTES = {
   '': () => import('./views/dashboard.js'),
   'weight': () => import('./views/weight.js'),
   'food': () => import('./views/food.js'),
-  'exercise': () => import('./views/exercise.js'),
-  'gym': () => import('./views/gym.js'),
+  'training': () => import('./views/training.js'),
+  // 兼容旧深链接：#/exercise → 训练/运动记录；#/gym → 训练/动作库
+  'exercise': () => import('./views/training.js').then((mod) => ({
+    render: (root) => mod.render(root, { defaultTab: 'log' }),
+  })),
+  'gym': () => import('./views/training.js').then((mod) => ({
+    render: (root) => mod.render(root, { defaultTab: 'library' }),
+  })),
   'water': () => import('./views/water.js'),
+  'reports': () => import('./views/reports.js'),
   'settings': () => import('./views/settings.js'),
   'account': () => import('./views/account.js'),
   'debug': () => import('./views/debug.js'),
 };
 
-// 账号页不是高频页面，只从设置页进入，不占底部 tab。
-export const TAB_ROUTES = ['', 'weight', 'food', 'exercise', 'gym', 'water'];
+// 底部主导航 5 项（B02）：今日 / 体重 / 饮食 / 训练 / 饮水
+export const TAB_ROUTES = ['', 'weight', 'food', 'training', 'water'];
+
+function activeTabRouteOf(route) {
+  if (route === 'exercise' || route === 'gym') return 'training';
+  return TAB_ROUTES.includes(route) ? route : null;
+}
 
 let renderToken = 0;
 
@@ -28,6 +40,19 @@ function make(tag, className, text) {
 function parseRoute(hash) {
   const raw = String(hash || '').replace(/^#/, '').replace(/^\/+/, '').split('?')[0].replace(/\/+$/, '');
   return Object.prototype.hasOwnProperty.call(ROUTES, raw) ? raw : (raw === '' ? '' : null);
+}
+
+/** 解析当前 hash 的查询参数（如 #/settings?section=vision&date=2026-12-20）。 */
+export function getRouteParams(hash) {
+  const src = String(hash !== undefined ? hash : (typeof window !== 'undefined' && window.location ? window.location.hash : ''));
+  const idx = src.indexOf('?');
+  const out = {};
+  if (idx < 0) return out;
+  const query = src.slice(idx + 1);
+  if (!query) return out;
+  const params = new URLSearchParams(query);
+  for (const [k, v] of params.entries()) out[k] = v;
+  return out;
 }
 
 function normalizeHash(hash) {
@@ -155,8 +180,9 @@ async function renderRoute() {
   const page = make('div', motion ? 'page fade-in hms-page-enter' : 'page fade-in');
   host.replaceChildren(page);
 
+  const activeTab = activeTabRouteOf(route);
   for (const tab of document.querySelectorAll('.tab')) {
-    tab.classList.toggle('tab--active', tab.dataset.route === route && TAB_ROUTES.includes(route));
+    tab.classList.toggle('tab--active', activeTab != null && tab.dataset.route === activeTab);
   }
 
   try {
@@ -388,8 +414,31 @@ export async function setupAutoSync(env = {}) {
   });
 }
 
+async function syncThemeFromStore() {
+  try {
+    const [ui, store] = await Promise.all([loadUi(), import('./js/store.js')]);
+    const settings = await store.getSettings();
+    if (ui && typeof ui.applyTheme === 'function') {
+      ui.applyTheme({ themeMode: settings.themeMode, themeAccent: settings.themeAccent });
+    }
+  } catch { /* 主题同步失败不影响启动 */ }
+}
+
+function applyCachedTheme() {
+  try {
+    const mode = localStorage.getItem('hms.themeMode') || 'light';
+    const accent = localStorage.getItem('hms.themeAccent') || 'purple';
+    if (typeof document !== 'undefined' && document.documentElement) {
+      if (mode === 'system') document.documentElement.removeAttribute('data-theme');
+      else document.documentElement.setAttribute('data-theme', mode);
+      document.documentElement.setAttribute('data-accent', accent);
+    }
+  } catch { /* 忽略 */ }
+}
+
 export function boot() {
-  window.HMS = { navigate, refresh };
+  window.HMS = { navigate, refresh, getRouteParams };
+  applyCachedTheme();
   window.addEventListener('hashchange', () => { renderRoute(); });
   registerServiceWorker();
   probeStorage();
@@ -408,7 +457,10 @@ export function boot() {
     }
   }
   // 账号先就绪，再渲染首屏；prepareAccounts 自己吞掉失败，这里只兜底一次。
-  return prepareAccounts().then(() => renderRoute(), (error) => {
+  return prepareAccounts().then(() => {
+    syncThemeFromStore();
+    return renderRoute();
+  }, (error) => {
     if (typeof console !== 'undefined') console.error('[HMS] 启动失败：', error);
     return renderRoute();
   });

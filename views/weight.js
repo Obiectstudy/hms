@@ -2,7 +2,7 @@
 // 存储永远是 kg；斤只是「显示与输入」单位，落库前一律过 unitToKg。
 import { el, clear, rulerPicker, lineChart, bar, toast, confirmDialog, emptyState, fmt1, fmtDateCN, staggerEnter, armPageMotion, countUp } from '../js/ui.js';
 import {
-  localDateStr, bmi, bmiClass, bmiGaps, weightStats, movingAverage,
+  localDateStr, daysAgo, bmi, bmiClass, bmiGaps, weightStats, movingAverage,
   WEIGHT_UNITS, kgToUnit, unitToKg, weightStep, weightRange, weightUnitLabel,
 } from '../js/nutrition.js';
 import {
@@ -262,15 +262,27 @@ export async function render(root) {
 
   let unit = WEIGHT_UNITS.includes(settings && settings.weightUnit) ? settings.weightUnit : 'kg';
   let mode = 'ruler';
+  let rangeDays = 30;
   // 录入起点：最近一次体重按当前单位显示；没有数据时给一个常见起点，免得刻度停在边界上。
   let display = kgToUnit(stats.latest == null ? 60 : stats.latest, unit);
 
   const unitLabel = () => weightUnitLabel(unit);
   const show = (kgValue) => kgToUnit(kgValue, unit);
+  const hasData = stats.latest != null;
 
-  root.appendChild(el('div', { className: 'col' },
-    el('div', { className: 'h1', text: '体重' }),
-    el('div', { className: 'muted', text: '每天同一时间称重，趋势比单次数值更可信' }),
+  root.appendChild(el('div', { className: 'row row--between' },
+    el('div', { className: 'col' },
+      el('div', { className: 'h1', text: '体重' }),
+      el('div', { className: 'muted', text: '每天同一时间称重，趋势比单次数值更可信' }),
+    ),
+    hasData ? el('button', {
+      className: 'btn btn--primary btn--sm',
+      text: '记录体重',
+      onClick: () => {
+        if (typeof entryCard.scrollIntoView === 'function') entryCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        focusEntry();
+      },
+    }) : null,
   ));
 
   // ---- 录入 ----
@@ -376,6 +388,15 @@ export async function render(root) {
       focusEntry();
       return;
     }
+    const existing = weights.find((w) => w.date === date);
+    if (existing) {
+      const ok = await confirmDialog({
+        title: '覆盖已有体重记录？',
+        message: `${fmtDateCN(date)} 已有记录 ${fmt1(show(existing.weightKg))} ${unitLabel()}，保存将覆盖为 ${fmt1(shownValue)} ${unitLabel()}。`,
+        okText: '确认覆盖',
+      });
+      if (!ok) return;
+    }
     const bodyFatPct = fatInput.value === '' ? undefined : Number(fatInput.value);
     saveBtn.disabled = true;
     try {
@@ -393,10 +414,10 @@ export async function render(root) {
     }
   });
 
-  root.appendChild(el('div', { className: 'card col' },
+  const entryCard = el('div', { className: 'card col' },
     el('div', { className: 'card__head', style: { marginBottom: '0' } },
       el('div', { className: 'card__title', text: '记录' }),
-      el('div', { className: 'muted', text: '同一天再次保存会覆盖' }),
+      el('div', { className: 'muted', text: '同日保存前会提示确认覆盖' }),
     ),
     el('div', { className: 'weight-readout' }, valueText, unitChip),
     entryBox,
@@ -407,11 +428,17 @@ export async function render(root) {
       el('label', { className: 'field' }, el('span', { className: 'field__label', text: '备注' }), noteInput),
     ),
     saveBtn,
-  ));
+  );
 
-  // ---- 最新 / 趋势 / 历史：切单位要整块重画，所以放进一个容器 ----
+  // ---- 最新 / 趋势 / 历史：有数据时先展示最新值与趋势，无记录时优先首录（B05） ----
   const summaryBox = el('div', { className: 'col' });
-  root.appendChild(summaryBox);
+  if (hasData) {
+    root.appendChild(summaryBox);
+    root.appendChild(entryCard);
+  } else {
+    root.appendChild(entryCard);
+    root.appendChild(summaryBox);
+  }
 
   function renderSummary() {
     clear(summaryBox);
@@ -456,8 +483,10 @@ export async function render(root) {
       // BMI 区块：身高或体重缺一就不渲染（不再摆一行「BMI —」占位）。
       const panel = bmiPanel(stats.latest, profile && profile.heightCm);
       if (panel) {
-        latestCard.appendChild(el('div', { className: 'divider' }));
-        latestCard.appendChild(panel);
+        latestCard.appendChild(el('details', { className: 'weight-bmi' },
+          el('summary', { text: `BMI ${fmt1(bmi({ weightKg: stats.latest, heightCm: profile.heightCm }))} · 查看区间图解` }),
+          panel,
+        ));
       }
 
       if (target && stats.series.length) {
@@ -485,15 +514,26 @@ export async function render(root) {
     }
     summaryBox.appendChild(latestCard);
 
-    const recent = weights.slice(-30);
+    const startDate = daysAgo(rangeDays - 1);
+    const recent = weights.filter(w => w.date >= startDate && w.date <= localDateStr());
+    const rangeTabs = el('div', { className: 'range-tabs', attr: { role: 'group', 'aria-label': '趋势日期范围' } },
+      [7, 30, 60].map((d) => el('button', {
+        className: `range-tab${rangeDays === d ? ' is-active' : ''}`,
+        type: 'button',
+        text: `${d} 天`,
+        attr: { 'aria-pressed': String(rangeDays === d) },
+        onClick: () => { rangeDays = d; renderSummary(); },
+      })),
+    );
     const trendCard = el('div', { className: 'card col' },
       el('div', { className: 'card__head', style: { marginBottom: '0' } },
-        el('div', { className: 'card__title', text: '30 天趋势' }),
-        el('div', { className: 'muted', text: `${recent.length} 个数据点` }),
+        el('div', { className: 'card__title', text: `${rangeDays} 天趋势` }),
+        rangeTabs,
       ),
+      el('div', { className: 'muted', text: `${recent.length} 个有效数据点（缺测日不填 0）` }),
     );
     if (!recent.length) {
-      trendCard.appendChild(emptyState('近 30 天没有数据', '记录今天的体重', focusEntry));
+      trendCard.appendChild(emptyState(`近 ${rangeDays} 天没有数据`, '记录今天的体重', focusEntry));
     } else {
       // 每日线（原样式）交给 ui.lineChart；均线只叠一层虚线，两个都在同一 viewBox 里对齐。
       const dailyPoints = recent.map((w) => ({ x: w.date, y: show(w.weightKg) }));

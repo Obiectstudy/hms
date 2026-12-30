@@ -3,6 +3,11 @@ import { run as runVision } from './vision.test.mjs';
 import { run as runFoodsData } from './foods.data.test.mjs';
 import { run as runGym } from './gym.test.mjs';
 import { run as runCloud } from './cloud.test.mjs';
+import { run as runStageA } from './stage-a.test.mjs';
+import { run as runStageB } from './stage-b.test.mjs';
+import { run as runStageC } from './stage-c.test.mjs';
+import { run as runStageD } from './stage-d.test.mjs';
+import { run as runStageE } from './stage-e.test.mjs';
 import { run as runUi } from './ui.smoke.mjs';
 import { run as runIntegration } from './integration.mjs';
 
@@ -13,6 +18,11 @@ const suites = [
   ['foods-data', runFoodsData],
   ['gym', runGym],
   ['cloud', runCloud],
+  ['stage-a', runStageA],
+  ['stage-b', runStageB],
+  ['stage-c', runStageC],
+  ['stage-d', runStageD],
+  ['stage-e', runStageE],
   ['ui', runUi],
   ['integration', runIntegration],
 ];

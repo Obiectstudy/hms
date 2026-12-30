@@ -24,7 +24,7 @@ v1 明确**不做**：账号登录、多成员档案、云同步、社交/分享
 - 纯静态：零构建、零 npm 依赖、原生 ES Module（`<script type="module">`）。
 - 部署到 GitHub Pages（项目页，URL 形如 `https://<user>.github.io/<repo>/`）：
   **所有资源引用一律用相对路径**（`./js/db.js`、`./sw.js`），禁止以 `/` 开头的绝对路径。
-- 数据全部落在浏览器 IndexedDB，不上传任何服务器（除用户主动调用的视觉识别 API）。
+- 数据默认落在浏览器 IndexedDB；登录云同步后仅同步业务数据（不含 API Key、令牌、照片原件）；主动调用视觉识别时才发送当前压缩照片。
 - 视觉识别：阿里百炼 DashScope OpenAI 兼容模式
   `https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions`，模型默认 `qwen3-vl-plus`（2026-10-20 依据真实账号可用模型清单修正，见 §13 变更记录）。
   实测该端点返回 `access-control-allow-origin: *`，浏览器可直连；Key 存 IndexedDB 元数据，仅本机。
@@ -565,3 +565,12 @@ export async function switchAccount(id): Promise<Account>
 - **后端选型**：实测（直连、不走代理）`leancloud.cn` 通、`supabase.co` 通、`workers.dev` 断、`vercel.app` 断、`api.github.com` 断。
   浏览器里的 PWA 还额外要求后端发 CORS 头 —— 这两条一起排除了 WebDAV/网盘方案。
   候选：LeanCloud 国内版（家人手机无梯子也能用，需实名）/ Supabase（邮箱注册与密码重置开箱即用，国内访问不稳）/ 腾讯云开发。
+
+## 16. 健身动作演示
+
+- 8 个肌群、57 个动作均有双视角演示。区分「热门」与「全部」，全部动作均有演示时移除多余的「只看演示」筛选并保留播放入口，可叠加肌群与关键词（含器械与别名）搜索。
+- 在 `#/gym` 按动作 ID 打开演示。列表沿用肌群图标，只在当前动作详情里绘制人物和器械。器械库保持原有交互。
+- 动作插画由本地姿势数据和 WebGL 绘制，随 PWA 预缓存和 APK 资源一起分发，无外部素材或联网依赖。
+- 镜头按完整动作周期取景。左右交替、静态支撑和波比跳按各自阶段显示提示，演示时长不代表训练时长。
+- 循环演示支持暂停、进度定位、慢放，系统要求减弱动态效果时从静止画面开始。切换动作或关闭弹层即停止播放并回收资源。
+- 要领、常见错误和呼吸节奏可以展开查阅。缺动作、缺渲染能力或绘制失败时自动显示原有说明。动作示意仅供参考。

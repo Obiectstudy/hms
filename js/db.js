@@ -10,10 +10,10 @@ const DB_VERSION = 1;
 const ALL_STORES = ['meta', ...BUSINESS_STORES, 'photos'];
 // 导入备份 / 拉取云端快照时恢复哪些 meta：档案、目标、套餐模板、设置都要跟着账号走。
 // 照片本体不进快照（二进制太大），API Key 属于设备本地凭据（见 pure.js 的密钥边界），两者都不在这里。
-const IMPORTABLE_META = ['profile', 'goals', 'mealTemplates', 'settings'];
+const IMPORTABLE_META = ['profile', 'goals', 'mealTemplates', 'settings', 'favoriteExercises', 'trainingPlans', 'workoutSessions'];
 // 每次同步都会变、内容上不算「本机改动」的 meta 键（与 store.js / sync.js 的 SYNC_VOLATILE_META_KEYS 一致）。
 // 写同步锚点 / 导出时间不通知：否则「同步写锚点 → 通知 → 再同步」会自我循环。
-const QUIET_META_KEYS = ['syncState', 'lastExportedAt'];
+const QUIET_META_KEYS = ['syncState', 'lastExportedAt', 'waterHistory', 'activeRestTimer'];
 // 只有进得了快照的表才算「本机改动」：photos 不进快照，单独存一张照片不该触发一次同步。
 const NOTIFY_STORES = [...BUSINESS_STORES, 'meta'];
 
@@ -116,12 +116,51 @@ export async function withMutedMutations(fn) {
   }
 }
 
-function notifyMutation(stores) {
+// 同步提示按库隔离，仅保存状态和本地变更序号，不写入业务快照。
+const syncHints = new Map();
+function readHint(name) {
+  try { return JSON.parse(localStorage.getItem('hms.syncHint.' + name)) || syncHints.get(name) || {}; }
+  catch { return syncHints.get(name) || {}; }
+}
+function saveHint(name, hint) {
+  syncHints.set(name, hint);
+  try { localStorage.setItem('hms.syncHint.' + name, JSON.stringify(hint)); } catch { /* 会话内仍可用 */ }
+}
+const hintObservers = new Set();
+export function observeSync(handler) {
+  hintObservers.add(handler);
+  return () => hintObservers.delete(handler);
+}
+export function beginSync() {
+  const name = getDbName();
+  const serial = readHint(name).serial || 0;
+  return (result) => {
+    const current = readHint(name);
+    // 上传期间新增的本地记录仍待同步。
+    const changed = serial !== (current.serial || 0);
+    const dirty = changed && result.action !== 'pull' && result.action !== 'conflict-pull';
+    saveHint(name, { ...current, failed: !result.ok, dirty: result.ok ? dirty : current.dirty });
+    for (const handler of hintObservers) {
+      Promise.resolve().then(() => handler(name, result)).catch(() => {});
+    }
+  };
+}
+export function syncLabelOf(loggedIn, state, dirty = null) {
+  if (!loggedIn) return '仅本机';
+  const hint = readHint(getDbName());
+  if (hint.failed) return '同步失败';
+  return state?.savedAt && !(dirty ?? hint.dirty ?? true) ? '已同步' : '待同步';
+}
+
+function notifyMutation(stores, dbName, date) {
   const touched = stores.filter((name) => NOTIFY_STORES.includes(name));
-  if (muteDepth > 0 || !touched.length || !mutationHandlers.size) return;
+  if (!touched.length) return;
+  const hint = readHint(dbName);
+  saveHint(dbName, { ...hint, dirty: true, serial: (hint.serial || 0) + 1 });
+  if (muteDepth > 0 || !mutationHandlers.size) return;
   for (const handler of [...mutationHandlers]) {
     try {
-      const result = handler({ stores: touched });
+      const result = handler({ stores: touched, dbName, date });
       if (result && typeof result.then === 'function') result.catch(() => {});
     } catch {
       /* 通知失败不能把已落库的写入连累成失败 */
@@ -316,7 +355,7 @@ async function readOp(store, fn) {
  * 写操作：等事务 oncomplete 才 resolve，保证调用方拿到的是「真的落库了」。
  * quiet = 这次写入在内容上不算「本机改动」（同步锚点等），不触发写入通知。
  */
-async function writeOp(stores, fn, quiet = false) {
+async function writeOp(stores, fn, quiet = false, date = null) {
   const list = Array.isArray(stores) ? stores : [stores];
   for (const name of list) assertStore(name);
   const db = await openDb();
@@ -331,7 +370,7 @@ async function writeOp(stores, fn, quiet = false) {
     const box = { value: undefined };
     t.oncomplete = () => {
       // 事务真的落库之后才通知：失败 / 中止的写入不会被误报成「有改动」
-      if (!quiet) notifyMutation(list);
+      if (!quiet) notifyMutation(list, db.name || getDbName(), date);
       resolve(box.value);
     };
     t.onerror = () => reject(toDbError(t.error));
@@ -359,6 +398,39 @@ export async function isAvailable() {
   }
 }
 
+// 仅兼容没有 IDBKeyRange 的精简存储实现。浏览器和 WebView 使用已有的 by_date 索引。
+export async function dateRange(store, from, to) {
+  if (to && to < from) return [];
+  if (typeof IDBKeyRange === 'undefined') {
+    return (await getAll(store)).filter(r => r.date >= from && (!to || r.date <= to));
+  }
+  const range = to ? IDBKeyRange.bound(from, to) : IDBKeyRange.lowerBound(from);
+  return readOp(store, os => reqP(os.index('by_date').getAll(range)));
+}
+
+export async function hasRows(store) {
+  return readOp(store, async os => typeof os.count === 'function'
+    ? (await reqP(os.count())) > 0 : (await reqP(os.getAll())).length > 0);
+}
+
+// 逆序读取，满足数量即停。餐次需读完边界日，交给调用方按 createdAt 排序。
+export async function newestRows(store, { through, limit, accept = () => true, wholeDay = false }) {
+  if (typeof IDBKeyRange === 'undefined') return getAll(store);
+  const bound = through ? IDBKeyRange.upperBound(through) : null;
+  return readOp(store, os => new Promise((resolve, reject) => {
+    const request = os.index('by_date').openCursor(bound, 'prev');
+    const rows = [];
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const cursor = request.result;
+      if (!cursor || (rows.length >= limit && cursor.key !== rows[rows.length - 1].date)) return resolve(rows);
+      if (accept(cursor.value)) rows.push(cursor.value);
+      if (!wholeDay && rows.length >= limit) return resolve(rows);
+      cursor.continue();
+    };
+  }));
+}
+
 export async function getAll(store) {
   return readOp(store, (os) => reqP(os.getAll()));
 }
@@ -375,7 +447,7 @@ export async function put(store, obj) {
     req.onsuccess = () => {
       box.value = req.result;
     };
-  }, quiet);
+  }, quiet, obj?.date || null);
 }
 
 export async function del(store, key) {
@@ -471,6 +543,12 @@ async function restoreMeta(src, replace) {
     if (value == null) continue;
     await setMeta(key, value);
   }
+  // 保留新版本客户端写入的未知 meta 字段，绝不静默抹掉（C01）。
+  for (const [key, value] of Object.entries(meta)) {
+    if (IMPORTABLE_META.includes(key) || isQuietMetaKey(key) || value == null) continue;
+    if (!replace && (await getMeta(key, null)) != null) continue;
+    await setMeta(key, value);
+  }
 }
 
 /**
@@ -506,6 +584,24 @@ async function loadAllInner(payload, mode = 'merge') {
     }
   });
 
+  // 外部导入/同步会改变饮水总量：清空或剔除受影响日期的撤销历史，避免猜测扣减量。
+  if (replace) {
+    await del('meta', 'waterHistory');
+  } else if (plans.waters.length) {
+    const history = await getMeta('waterHistory', null);
+    if (history && typeof history === 'object') {
+      const next = { ...history };
+      let changed = false;
+      for (const row of plans.waters) {
+        if (row && row.date && row.date in next) {
+          delete next[row.date];
+          changed = true;
+        }
+      }
+      if (changed) await setMeta('waterHistory', next);
+    }
+  }
+
   await restoreMeta(src, replace);
   return counts;
 }
@@ -524,9 +620,14 @@ async function clearStores(names) {
   });
 }
 
-/** 清空 5 个业务 store（4 张明细 + photos），保留 meta。清空期间静默（不触发写入通知）。 */
+/** 清空 5 个业务 store（4 张明细 + photos），保留 meta（同时清掉已失效的饮水撤销历史）。清空期间静默。 */
 export async function clearBusinessData() {
-  return withMutedMutations(() => clearStores([...BUSINESS_STORES, 'photos']));
+  return withMutedMutations(async () => {
+    await clearStores([...BUSINESS_STORES, 'photos']);
+    await del('meta', 'waterHistory');
+    await del('meta', 'workoutSessions');
+    await del('meta', 'activeRestTimer');
+  });
 }
 
 export { BUSINESS_STORES, normalizeRecord };

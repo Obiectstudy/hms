@@ -88,6 +88,35 @@ export function fmtTime(ts) {
   return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+const VALID_THEME_MODES = ['light', 'dark', 'system'];
+const VALID_THEME_ACCENTS = ['purple', 'teal', 'blue', 'rose'];
+const THEME_META_COLOR = {
+  light: { purple: '#7B6CF6', teal: '#0D9488', blue: '#2563EB', rose: '#E11D48' },
+  dark: { purple: '#171622', teal: '#111A1B', blue: '#111622', rose: '#1D1419' },
+};
+
+/** 应用主题模式与强调色（B01 / D04），无 DOM 时安全跳过。 */
+export function applyTheme({ themeMode = 'light', themeAccent = 'purple' } = {}) {
+  const mode = VALID_THEME_MODES.includes(themeMode) ? themeMode : 'light';
+  const accent = VALID_THEME_ACCENTS.includes(themeAccent) ? themeAccent : 'purple';
+  try {
+    if (globalThis.localStorage) {
+      globalThis.localStorage.setItem('hms.themeMode', mode);
+      globalThis.localStorage.setItem('hms.themeAccent', accent);
+    }
+  } catch { /* 隐私模式忽略 */ }
+  if (typeof document === 'undefined' || !document.documentElement) return { mode, accent };
+  const root = document.documentElement;
+  if (mode === 'system') root.removeAttribute('data-theme');
+  else root.setAttribute('data-theme', mode);
+  root.setAttribute('data-accent', accent);
+  const darkActive = mode === 'dark'
+    || (mode === 'system' && typeof matchMedia === 'function' && matchMedia('(prefers-color-scheme: dark)').matches);
+  const meta = document.querySelector?.('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', (darkActive ? THEME_META_COLOR.dark : THEME_META_COLOR.light)[accent] || '#7B6CF6');
+  return { mode, accent, darkActive };
+}
+
 // 同屏最多留几条 toast。切页不再清 toast（见 clearOverlays：它是自带生命周期的非阻塞提示），
 // 所以数量上限必须自己管：快速连点 / 连续操作只保留最新的这几条，不会堆成一面墙。
 const MAX_LIVE_TOASTS = 5;
