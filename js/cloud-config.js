@@ -84,11 +84,24 @@ export function readCloudAuth(accountId) {
     username: text(parsed.username),
     token: text(parsed.token),
     expiresAt: normalizeExpiresAt(parsed.expiresAt),
+    needsLogin: parsed.needsLogin === true,
     // 注册时拿到、但用户还没点「我已保存」的恢复码：先留在本机，切页也不会永久丢掉
     pendingRecoveryCode: text(parsed.pendingRecoveryCode),
   };
-  if (!auth.serverId && !auth.username && !auth.token && !auth.pendingRecoveryCode) return null;
+  if (auth.token && auth.expiresAt && auth.expiresAt <= Date.now()) {
+    auth.token = '';
+    auth.needsLogin = true;
+    writeRaw(key, JSON.stringify(auth));
+  }
+  if (!auth.serverId && !auth.username && !auth.token && !auth.pendingRecoveryCode && !auth.needsLogin) return null;
   return auth;
+}
+
+// 只处理发起这次请求的会话，避免迟到的 401 清掉刚刚重新登录的新会话。
+export function expireCloudSession(accountId, usedToken) {
+  const current = readCloudAuth(accountId);
+  if (!usedToken || current?.token !== usedToken) return false;
+  return writeRaw(authKey(accountId), JSON.stringify({ ...current, token: '', expiresAt: null, needsLogin: true }));
 }
 
 /** 部分更新：只传 token 时不会把 serverId / username 冲掉。写不进去返回 null。 */
@@ -101,7 +114,8 @@ export function writeCloudAuth(accountId, patch = {}) {
     serverId: src.serverId === undefined ? current.serverId : text(src.serverId),
     username: src.username === undefined ? current.username : text(src.username),
     token: src.token === undefined ? current.token : text(src.token),
-    expiresAt: src.expiresAt === undefined ? current.expiresAt : normalizeExpiresAt(src.expiresAt),
+    expiresAt: src.expiresAt === undefined && src.token === undefined ? current.expiresAt : normalizeExpiresAt(src.expiresAt),
+    needsLogin: src.token === undefined ? current.needsLogin : false,
     pendingRecoveryCode: src.pendingRecoveryCode === undefined
       ? current.pendingRecoveryCode
       : text(src.pendingRecoveryCode),
@@ -122,7 +136,7 @@ export function clearCloudToken(accountId) {
   const current = readCloudAuth(accountId);
   if (!current) return false;
   if (!current.serverId && !current.username) return writeRaw(key, null);
-  return writeRaw(key, JSON.stringify({ ...current, token: '', expiresAt: null }));
+  return writeRaw(key, JSON.stringify({ ...current, token: '', expiresAt: null, needsLogin: false }));
 }
 
 /**

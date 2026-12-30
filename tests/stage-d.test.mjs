@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import {
   weekRangeOf,
+  readStreak,
   shiftWeek,
   computeWeeklyReport,
   compareReports,
@@ -61,6 +62,33 @@ export async function run() {
     const series = buildTrendSeries({ rows: [], days: 30, today: '2026-12-23' });
     assert.equal(series.length, 30);
     assert.ok(series.every((p) => p.kcal === null && p.weightKg === null));
+  });
+
+  await check('2.3.4 连续 30 / 56 / 90 / 400 天，跨周、跨年和断档', async () => {
+    const dates = Array.from({ length: 402 }, (_, i) => new Date(Date.UTC(2026, 0, 10 - i)).toISOString().slice(0, 10));
+    for (const days of [0, 10, 30, 56, 90, 400]) {
+      let calls = 0;
+      assert.equal(await readStreak(dates[0], async (start, end) => {
+        calls++;
+        return dates.filter(date => date >= start && date <= end && date !== dates[days]).map(date => ({ date, water: 200 }));
+      }), days);
+      assert.equal(calls, Math.floor(days / 56) + 1);
+    }
+  });
+
+  await check('2.3.4 周报使用每日目标原始克数，未满目标不算达标，旧数据标注估算', () => {
+    const before = { calorieTarget: 2000, protein: { g: 98 }, water: { ml: 2000 } };
+    const after = { calorieTarget: 2000, protein: { g: 125 }, water: { ml: 2500 } };
+    const data = { goals: after, snapshots: { '2026-12-21': before, '2026-12-22': before },
+      weekStart: '2026-12-21', today: '2026-12-23', rows: [
+        { date: '2026-12-21', kcal: 1800, protein: 98, water: 2000 },
+        { date: '2026-12-22', kcal: 1800, protein: 97, water: 1999 },
+        { date: '2026-12-23', kcal: 1800, protein: 120, water: 2400 },
+      ] };
+    const report = computeWeeklyReport(data);
+    assert.equal(report.proteinHitDays, 1);
+    assert.equal(report.waterHitDays, 1);
+    assert.match(computeWeeklyReport({ ...data, snapshots: { baseline: before } }).goalsNote, /估算/);
   });
 
   return { passed, failed: failures.length, failures };

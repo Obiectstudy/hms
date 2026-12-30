@@ -4,16 +4,17 @@
  */
 
 import { normalizeRecord, planImport, BUSINESS_STORES, mergeRemoteIntoLocal } from './pure.js';
+import { syncDigestOf, stripExportSecrets, isSensitiveKey } from './sync.js';
 import { getActiveAccount, dbNameForAccount, connectDb, LEGACY_DB_NAME } from './accounts.js';
 
 const DB_VERSION = 1;
 const ALL_STORES = ['meta', ...BUSINESS_STORES, 'photos'];
 // 导入备份 / 拉取云端快照时恢复哪些 meta：档案、目标、套餐模板、设置都要跟着账号走。
 // 照片本体不进快照（二进制太大），API Key 属于设备本地凭据（见 pure.js 的密钥边界），两者都不在这里。
-const IMPORTABLE_META = ['profile', 'goals', 'mealTemplates', 'settings', 'favoriteExercises', 'trainingPlans', 'workoutSessions'];
+
 // 每次同步都会变、内容上不算「本机改动」的 meta 键（与 store.js / sync.js 的 SYNC_VOLATILE_META_KEYS 一致）。
 // 写同步锚点 / 导出时间不通知：否则「同步写锚点 → 通知 → 再同步」会自我循环。
-const QUIET_META_KEYS = ['syncState', 'lastExportedAt', 'waterHistory', 'activeRestTimer'];
+const QUIET_META_KEYS = ['syncState', 'lastExportedAt', 'waterHistory', 'activeRestTimer', 'restorePoint', 'conflictBackup'];
 // 只有进得了快照的表才算「本机改动」：photos 不进快照，单独存一张照片不该触发一次同步。
 const NOTIFY_STORES = [...BUSINESS_STORES, 'meta'];
 
@@ -355,14 +356,14 @@ async function readOp(store, fn) {
  * 写操作：等事务 oncomplete 才 resolve，保证调用方拿到的是「真的落库了」。
  * quiet = 这次写入在内容上不算「本机改动」（同步锚点等），不触发写入通知。
  */
-async function writeOp(stores, fn, quiet = false, date = null) {
+async function writeOp(stores, fn, quiet = false, date = null, snapshot = null) {
   const list = Array.isArray(stores) ? stores : [stores];
   for (const name of list) assertStore(name);
   const db = await openDb();
   return new Promise((resolve, reject) => {
     let t;
     try {
-      t = db.transaction(list, 'readwrite');
+      t = db.transaction(snapshot && !list.includes('meta') ? [...list, 'meta'] : list, 'readwrite');
     } catch (err) {
       reject(toDbError(err));
       return;
@@ -376,7 +377,22 @@ async function writeOp(stores, fn, quiet = false, date = null) {
     t.onerror = () => reject(toDbError(t.error));
     t.onabort = () => reject(toDbError(t.error));
     try {
-      fn((name) => t.objectStore(name), box);
+      // 记录和当天目标一次提交。过去日期只补缺失的目标，避免补记时改写已有历史。
+      if (snapshot) {
+        const os = t.objectStore('meta');
+        const req = os.get('goalSnapshots');
+        req.onsuccess = () => {
+          const days = req.result?.value || {};
+          if (snapshot.keepExisting && days[snapshot.date]) return;
+          const next = { ...days, [snapshot.date]: snapshot.targets };
+          if (snapshot.baseline && !next.baseline) next.baseline = snapshot.baseline;
+          os.put({ key: 'goalSnapshots', value: next });
+        };
+      }
+      fn((name) => t.objectStore(name), box, error => {
+        try { t.abort(); } catch { /* 事务可能已中止 */ }
+        reject(toDbError(error));
+      });
     } catch (err) {
       try {
         t.abort();
@@ -440,14 +456,53 @@ export async function get(store, key) {
   return value ?? null;
 }
 
-export async function put(store, obj) {
+export async function put(store, obj, snapshot = null) {
   const quiet = store === 'meta' && isQuietMetaKey(obj && obj.key);
   return writeOp(store, (s, box) => {
     const req = s(store).put(obj);
     req.onsuccess = () => {
       box.value = req.result;
     };
-  }, quiet, obj?.date || null);
+  }, quiet, obj?.date || null, snapshot);
+}
+
+// 完成训练或调整时长时，训练摘要和关联运动记录必须一起提交。
+export async function commitWorkout(session, exercise, previous, snapshot = null) {
+  const owner = getDbName();
+  return writeOp(['meta', 'exercises'], (store, box, abort) => {
+    const meta = store('meta');
+    const exercises = store('exercises');
+    const read = meta.get('workoutSessions');
+    read.onsuccess = () => {
+      try {
+        const rows = read.result?.value || [];
+        const current = rows.find(row => row.id === session.id);
+        if (owner !== getDbName() || !current || current.deletedAt || current.status !== previous.status
+            || (current.updatedAt && current.updatedAt !== previous.updatedAt)) {
+          throw new Error('训练已变化，请刷新后重试');
+        }
+        const save = linked => {
+          const write = exercises.put({ ...linked, ...exercise });
+          write.onsuccess = () => {
+            const completed = { ...session, linkedExerciseId: Number(write.result) };
+            meta.put({ key: 'workoutSessions', value: rows.map(row => row.id === completed.id ? completed : row) });
+            if (previous.status === 'in_progress') meta.delete('activeRestTimer');
+            box.value = completed;
+          };
+        };
+        if (current.linkedExerciseId == null) {
+          if (previous.status === 'completed') throw new Error('该训练没有关联的运动记录');
+          save({ createdAt: Date.now(), type: 'strength' });
+        } else {
+          const linked = exercises.get(Number(current.linkedExerciseId));
+          linked.onsuccess = () => {
+            if (!linked.result) { abort(new Error('关联运动记录已被删除')); return; }
+            save(linked.result);
+          };
+        }
+      } catch (error) { abort(error); }
+    };
+  }, false, session.date, snapshot);
 }
 
 export async function del(store, key) {
@@ -499,7 +554,9 @@ export async function dumpAll() {
   ]);
 
   const meta = {};
-  for (const rec of metaRows) meta[rec.key] = rec.value;
+  for (const rec of metaRows) {
+    if (rec.key !== 'restorePoint') meta[rec.key] = rec.value;
+  }
 
   return {
     schemaVersion: Number(meta.schemaVersion) || DB_VERSION,
@@ -523,95 +580,130 @@ function metaToMap(meta) {
   return meta && typeof meta === 'object' ? meta : {};
 }
 
-/**
- * settings 的恢复也要过一遍密钥边界：备份 / 云端带来的 settings 覆盖本机，
- * 但排除键（apiKey）永远只认本机现有的那份——绝不让空值或别人的密钥把本机密钥冲掉。
- */
-async function settingsForRestore(incoming) {
-  const current = await getMeta('settings', null);
-  const merged = mergeRemoteIntoLocal({ remote: { settings: incoming }, local: { settings: current } });
-  const value = merged && merged.settings;
-  return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
-}
+const TABLE_LABELS = { weights: '体重', meals: '饮食', exercises: '运动', waters: '饮水' };
 
-async function restoreMeta(src, replace) {
-  const meta = metaToMap(src.meta);
-  for (const key of IMPORTABLE_META) {
-    if (!(key in meta) || meta[key] == null) continue;
-    if (!replace && (await getMeta(key, null)) != null) continue;
-    const value = key === 'settings' ? await settingsForRestore(meta[key]) : meta[key];
-    if (value == null) continue;
-    await setMeta(key, value);
-  }
-  // 保留新版本客户端写入的未知 meta 字段，绝不静默抹掉（C01）。
-  for (const [key, value] of Object.entries(meta)) {
-    if (IMPORTABLE_META.includes(key) || isQuietMetaKey(key) || value == null) continue;
-    if (!replace && (await getMeta(key, null)) != null) continue;
-    await setMeta(key, value);
-  }
-}
-
-/**
- * 导入。replace 先清空业务表；merge 只补缺失（已有键一律不覆盖），因此同一份备份
- * 重复导入不会让数据翻倍。返回实际写入条数。meta 按 IMPORTABLE_META 恢复（settings 走密钥边界）。
- * 内部实现：对外入口在下面，整段包在 withMutedMutations 里。
- */
-async function loadAllInner(payload, mode = 'merge') {
-  const src = payload && typeof payload === 'object' ? payload : {};
+// 旧备份可以没有 app 标记。覆盖必须提供全部表，防止把缺失的表当成空表。
+export function planRestore(payload, mode, current = {}, strict = true) {
   const replace = mode === 'replace';
-  const incoming = {};
-  const existing = {};
-
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)
+    || (payload.app != null && payload.app !== 'hms')
+    || !BUSINESS_STORES.some(name => Array.isArray(payload[name]))) {
+    throw new Error('导入失败：请选择 HMS 导出的 JSON 对象');
+  }
+  if (payload.meta != null && typeof payload.meta !== 'object') throw new Error('备份元数据格式错误');
+  const plans = {}, counts = {}, summary = [];
   for (const name of BUSINESS_STORES) {
-    incoming[name] = Array.isArray(src[name]) ? src[name] : [];
-    existing[name] = replace ? [] : await getAll(name);
-  }
-
-  // 只清 4 张明细表：photos 不在 JSON 里，误删等于永久丢照片，宁可留孤儿
-  if (replace) await clearStores(BUSINESS_STORES);
-
-  const plans = {};
-  const counts = { weights: 0, meals: 0, exercises: 0, waters: 0 };
-  for (const name of BUSINESS_STORES) {
-    plans[name] = planImport(name, existing[name], incoming[name]);
-    counts[name] = plans[name].length;
-  }
-
-  await writeOp(BUSINESS_STORES, (s) => {
-    for (const name of BUSINESS_STORES) {
-      const os = s(name);
-      for (const row of plans[name]) os.put(row);
+    if (!Array.isArray(payload[name]) && ((strict && replace) || name in payload)) {
+      throw new Error(TABLE_LABELS[name] + '数据表缺失或格式不正确，未修改本机数据');
     }
-  });
-
-  // 外部导入/同步会改变饮水总量：清空或剔除受影响日期的撤销历史，避免猜测扣减量。
-  if (replace) {
-    await del('meta', 'waterHistory');
-  } else if (plans.waters.length) {
-    const history = await getMeta('waterHistory', null);
-    if (history && typeof history === 'object') {
-      const next = { ...history };
-      let changed = false;
-      for (const row of plans.waters) {
-        if (row && row.date && row.date in next) {
-          delete next[row.date];
-          changed = true;
-        }
-      }
-      if (changed) await setMeta('waterHistory', next);
+    const incoming = payload[name] || [];
+    const existing = current[name] || [];
+    const clean = planImport(name, [], incoming);
+    if (strict && clean.length !== incoming.length) throw new Error(TABLE_LABELS[name] + '含无效或重复记录，请先检查备份');
+    const plan = replace ? clean : planImport(name, existing, incoming);
+    // 体重、饮水按日期唯一。不同设备可能把同一个自增编号给了不同日期。
+    const used = new Set(replace ? [] : existing.map(r => r.id));
+    for (const row of plan) {
+      if (row.id == null) continue;
+      if (used.has(row.id)) delete row.id;
+      else used.add(row.id);
     }
+    plans[name] = plan;
+    counts[name] = plan.length;
+    summary.push(TABLE_LABELS[name] + ' ' + existing.length + ' → ' + (replace ? plan.length : existing.length + plan.length)
+      + (replace ? '' : '（跳过 ' + (incoming.length - plan.length) + '）'));
   }
-
-  await restoreMeta(src, replace);
-  return counts;
+  return { plans, counts, summary };
 }
 
-/**
- * 对外的导入入口：导入备份与应用云端快照都走这里，整段静默 ——
- * 这些写入是「本机数据被外部来源替换」，通知出去就会变成「刚拉下来就立刻推回去」的回环。
- */
-export async function loadAll(payload, mode = 'merge') {
-  return withMutedMutations(() => loadAllInner(payload, mode));
+function applyMeta(os, src, current, replace, waters, undo) {
+  const incoming = stripExportSecrets({ meta: metaToMap(src.meta) }).meta;
+  if (replace) {
+    os.delete('waterHistory');
+    os.delete('activeRestTimer');
+    // 旧备份没有训练或目标历史时不能把当前数据错配给另一批记录。
+    for (const key of ['workoutSessions', 'goalSnapshots']) if (!(key in incoming)) os.delete(key);
+    if (undo) {
+      if (!('settings' in incoming)) {
+        const kept = Object.fromEntries(Object.entries(current.settings || {}).filter(([key]) => isSensitiveKey(key)));
+        if (Object.keys(kept).length) os.put({ key: 'settings', value: kept });
+        else os.delete('settings');
+      }
+      for (const key of Object.keys(current)) {
+        if (!isQuietMetaKey(key) && key !== 'settings' && !(key in incoming)) os.delete(key);
+      }
+    }
+  } else if (waters.length && current.waterHistory) {
+    const history = { ...current.waterHistory };
+    for (const row of waters) delete history[row.date];
+    os.put({ key: 'waterHistory', value: history });
+  }
+  for (const [key, value] of Object.entries(incoming)) {
+    if (undo && (key === 'waterHistory' || key === 'activeRestTimer')) {
+      os.put({ key, value });
+      continue;
+    }
+    if (isQuietMetaKey(key) || value == null) continue;
+    if (!replace && current[key] != null) {
+      if (key === 'goalSnapshots') os.put({ key, value: { ...value, ...current[key] } });
+      continue;
+    }
+    const restored = key === 'settings'
+      ? mergeRemoteIntoLocal({ remote: { settings: value }, local: { settings: current.settings } }).settings
+      : value;
+    if (restored != null) os.put({ key, value: restored });
+  }
+}
+
+// 所有读取和写入都属于同一个事务。最后一个读取请求完成时同步排队写入，
+// 中途异常、空间不足或约束冲突均由 IndexedDB 回滚，旧记录及上一个恢复点同时保留。
+export async function loadAll(payload, mode = 'merge', options = {}) {
+  const owner = getDbName();
+  const replace = mode === 'replace';
+  const { expectedChecksum, backup = false, undo = false, strict = Boolean(expectedChecksum) } = options;
+  const tables = [...BUSINESS_STORES, 'meta'];
+  if (expectedChecksum) tables.push('photos');
+  return withMutedMutations(() => writeOp(tables, (store, box, abort) => {
+    const before = {};
+    let pending = tables.length;
+    for (const name of tables) {
+      const req = name === 'photos' ? store(name).count() : store(name).getAll();
+      req.onsuccess = () => {
+        try {
+          if (name === 'photos') before.photoCount = req.result;
+          else if (name === 'meta') before.meta = metaToMap(req.result);
+          else before[name] = req.result.sort(byDateThenId);
+          if (--pending) return;
+          if (owner !== getDbName() || (options.isCurrent && !options.isCurrent())) {
+            throw new Error('本机账号或登录状态已变化，请重新操作');
+          }
+          const prior = before.meta.restorePoint;
+          delete before.meta.restorePoint;
+          before.schemaVersion = Number(before.meta.schemaVersion) || DB_VERSION;
+          if (expectedChecksum && syncDigestOf(before).checksum !== expectedChecksum) {
+            throw new Error(backup ? '预览后本机有新记录，请重新核对再导入' : '同步期间本机有新记录，已保留本机数据，请重新同步');
+          }
+          const src = undo ? prior?.payload : payload;
+          const { plans, counts } = planRestore(src, mode, before, strict);
+          const meta = store('meta');
+          if (backup) {
+            const snapshot = stripExportSecrets({ ...before, app: 'hms' });
+            for (const key of ['syncState', 'lastExportedAt', 'conflictBackup']) delete snapshot.meta[key];
+            meta.put({ key: 'restorePoint', value: { savedAt: Date.now(), payload: snapshot } });
+          }
+          for (const table of BUSINESS_STORES) {
+            const os = store(table);
+            if (replace) os.clear();
+            // 先写显式 ID，避免旧格式的无 ID 记录占用后面记录的键。
+            for (const row of plans[table]) if (row.id != null) os.put(row);
+            for (const row of plans[table]) if (row.id == null) os.put(row);
+          }
+          applyMeta(meta, src, before.meta, replace, plans.waters, undo);
+          box.value = counts;
+        } catch (error) { abort(error); }
+      };
+    }
+  }));
 }
 
 async function clearStores(names) {
@@ -627,6 +719,9 @@ export async function clearBusinessData() {
     await del('meta', 'waterHistory');
     await del('meta', 'workoutSessions');
     await del('meta', 'activeRestTimer');
+    await del('meta', 'goalSnapshots');
+    await del('meta', 'restorePoint');
+    await del('meta', 'conflictBackup');
   });
 }
 

@@ -459,6 +459,10 @@ export function boot() {
   // 账号先就绪，再渲染首屏；prepareAccounts 自己吞掉失败，这里只兜底一次。
   return prepareAccounts().then(() => {
     syncThemeFromStore();
+    // 冷启动时无需先打开账号页才能同步。
+    import('./views/account.js').then(m => {
+      if (!window.HMS.cloud) m.installCloudScheduler();
+    }).catch(() => {});
     return renderRoute();
   }, (error) => {
     if (typeof console !== 'undefined') console.error('[HMS] 启动失败：', error);

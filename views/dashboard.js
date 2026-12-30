@@ -119,6 +119,7 @@ export function dailyTargetRows(targets) {
 /** 推算依据一行：按减脂目标 · 蛋白 1.4 g/kg · 热量 −20%（缺字段就只说能说的那几段）。 */
 export function basisText(basis) {
   const b = basis && typeof basis === 'object' ? basis : {};
+  if (b.manual) return '按自定义营养比例';
   const kind = { cut: '减脂', maintain: '维持', bulk: '增肌' }[b.goalKind];
   const adjust = Number(b.calorieAdjustPct);
   const parts = [];
@@ -478,7 +479,7 @@ export async function render(root, options = {}) {
   const burned = Number(summary.burned) || 0;
   const waterMl = Number(summary.water) || 0;
   const waterTarget = Number(goals.waterMl) || 2000;
-  const calorieTarget = Number(goals.calorieTarget) || 1;
+  const calorieTarget = Number(targets?.calorieTarget || goals.calorieTarget) || 1;
   const exerciseCount = Array.isArray(summary.exercises) ? summary.exercises.length : 0;
 
   const nickname = (profile && profile.nickname) || (account && account.name) || '我';
@@ -487,7 +488,8 @@ export async function render(root, options = {}) {
   const loggedIn = Boolean(cloudAuth && cloudAuth.token);
   const syncButton = el('button', { type: 'button', onClick: () => go('#/account') });
   const showStatus = state => {
-    const label = syncLabelOf(loggedIn, state);
+    const auth = isCloudConfigured() && account?.id ? readCloudAuth(account.id) : null;
+    const label = auth?.needsLogin ? '需重新登录' : syncLabelOf(Boolean(auth?.token), state);
     const tone = label === '已同步' ? 'ok' : 'warn';
     syncButton.className = 'dash-sync-pill' + (loggedIn ? ' dash-sync-pill--' + tone : '');
     syncButton.textContent = label;

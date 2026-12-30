@@ -5,6 +5,7 @@
  */
 
 import * as db from './db.js';
+import { syncDigestOf } from './sync.js';
 import * as accounts from './accounts.js';
 import {
   localDateStr,
@@ -14,6 +15,7 @@ import {
   round1,
   WEIGHT_UNITS,
   dailyTargets,
+  targetMacros,
   inferGoalKind,
   GUIDE,
 } from './nutrition.js';
@@ -56,6 +58,7 @@ import {
   createSessionFromPlan,
   createQuickSession,
   buildCompletedSession,
+  correctWorkoutDuration,
 } from './training.js';
 
 // 与 js/vision.js 的 DEFAULT_* 保持一致；这里写字面量是为了不跨边界 import 别人的文件
@@ -113,7 +116,7 @@ const LAST_EXPORTED_KEY = 'lastExportedAt';
 const SYNC_STATE_KEY = 'syncState';
 const WATER_HISTORY_KEY = 'waterHistory';
 // 每次导出/同步都会变的 meta 字段：留在同步数据体里会让内容校验和永远算成「有改动」
-const SYNC_VOLATILE_META_KEYS = [SYNC_STATE_KEY, LAST_EXPORTED_KEY, WATER_HISTORY_KEY, REST_TIMER_KEY];
+const SYNC_VOLATILE_META_KEYS = [SYNC_STATE_KEY, LAST_EXPORTED_KEY, WATER_HISTORY_KEY, REST_TIMER_KEY, 'conflictBackup', 'restorePoint'];
 
 function num(v, fallback = 0) {
   const n = Number(v);
@@ -172,7 +175,9 @@ export async function saveProfile(p) {
   if (src.weightTargetKg != null && num(src.weightTargetKg) > 0) {
     profile.weightTargetKg = round1(num(src.weightTargetKg));
   }
-  await db.setMeta('profile', profile);
+  const [baseline, saved] = await Promise.all([currentDailyTargets(), db.getMeta('goals')]);
+  const targets = await dailyTargetsFrom(profile, saved || await computeDefaultGoals(profile));
+  await db.put('meta', { key: 'profile', value: profile }, { date: localDateStr(), targets, baseline });
 }
 
 /**
@@ -249,6 +254,7 @@ export function normalizeGoals(g, ctx = {}) {
     weightTargetKg,
     goalKind: explicit || inferGoalKind(weightKg, weightTargetKg),
     // null = 「按档位默认 g/kg」，而不是「0 g/kg」
+    ...(src.macroMode === 'manual' ? { macroMode: 'manual' } : {}),
     proteinGPerKg: gPerKg > 0 ? round1(clamp(gPerKg, PROTEIN_G_PER_KG_MIN, PROTEIN_G_PER_KG_MAX)) : null,
     fiberG: round1(clamp(num(src.fiberG, SAFE_GOALS.fiberG), GUIDE.fiberMinG, GUIDE.fiberMaxG)),
     sodiumMg: Math.round(clamp(num(src.sodiumMg, SAFE_GOALS.sodiumMg), 500, GUIDE.sodiumMaxMg)),
@@ -301,7 +307,7 @@ async function dailyTargetsFrom(profile, goals, weightOverride) {
   const goalKind = GOAL_KINDS.includes(g.goalKind)
     ? g.goalKind
     : inferGoalKind(weightKg, weightTargetKg);
-  return dailyTargets({
+  const targets = dailyTargets({
     sex: p.sex,
     weightKg: weightKg || 0,
     heightCm: num(p.heightCm),
@@ -315,13 +321,26 @@ async function dailyTargetsFrom(profile, goals, weightOverride) {
     fiberG: num(g.fiberG) > 0 ? num(g.fiberG) : undefined,
     sodiumMg: num(g.sodiumMg) > 0 ? num(g.sodiumMg) : undefined,
   });
+  targets.water.ml = g.waterMl || targets.water.ml;
+  if (g.macroMode === 'manual') {
+    const grams = targetMacros(targets.calorieTarget, { carb: g.carbPct, protein: g.proteinPct, fat: g.fatPct });
+    for (const key of ['protein', 'fat', 'carb']) targets[key] = { g: grams[key], pct: g[key + 'Pct'] };
+    targets.basis.manual = true;
+    targets.basis.gPerKg = null;
+  }
+  return targets;
 }
 
 /**
  * 当前生效的每日目标（比例 + 克数 + 依据 + 三餐分配直接可算）。
  * 只读：不落库、不写 meta。档案 / 目标都读不到时返回安全默认，绝不抛。
  */
-export async function currentDailyTargets() {
+export async function currentDailyTargets(date = localDateStr()) {
+  if (date < localDateStr()) {
+    const history = await getGoalSnapshots();
+    const frozen = history[date] || history.baseline;
+    if (frozen?.protein?.g > 0 && frozen?.water?.ml > 0 && frozen?.calorieTarget > 0) return frozen;
+  }
   const [profile, goals] = await Promise.all([safeGetProfile(), getGoals()]);
   return dailyTargetsFrom(profile, goals);
 }
@@ -349,8 +368,30 @@ export async function getGoals() {
   return computeDefaultGoals(await getProfile());
 }
 
+export async function getGoalSnapshots() {
+  return (await db.getMeta('goalSnapshots', {})) || {};
+}
+
+// 保存实际使用的克数，避免从四舍五入后的百分比反推。旧记录缺少历史目标时只保留一份基准。
+async function snapshotFor(date, weightOverride) {
+  const today = localDateStr();
+  const baseline = await currentDailyTargets();
+  let targets = baseline;
+  if (weightOverride) {
+    const [profile, saved] = await Promise.all([safeGetProfile(), db.getMeta('goals')]);
+    const goals = saved || (profile ? await computeDefaultGoals({ ...profile, weightKg: weightOverride }) : SAFE_GOALS);
+    targets = await dailyTargetsFrom(profile, goals, weightOverride);
+  }
+  // 补记时只能知道录入时的目标，保留估算标记，不覆盖已有的当日快照。
+  if (date < today) targets = { ...targets, estimated: true };
+  return { date, targets, keepExisting: date !== today, baseline };
+}
+
 export async function saveGoals(g) {
-  await db.setMeta('goals', normalizeGoals(g));
+  const goals = normalizeGoals(g);
+  const [profile, baseline] = await Promise.all([safeGetProfile(), currentDailyTargets()]);
+  const targets = await dailyTargetsFrom(profile, goals);
+  await db.put('meta', { key: 'goals', value: goals }, { date: localDateStr(), targets, baseline });
 }
 
 function normalizeWeightUnit(unit, fallback = DEFAULT_SETTINGS.weightUnit) {
@@ -502,23 +543,19 @@ export async function saveWorkoutSession(session) {
   const norm = normalizeWorkoutSession({ ...session, updatedAt: now }, now);
   if (!norm) throw new Error('训练会话数据无效');
   const idx = existing.findIndex((s) => s.id === norm.id);
+  if (idx >= 0 && existing[idx].status !== 'in_progress' && norm.status === 'in_progress') {
+    throw new Error('训练已结束，请刷新后查看');
+  }
+  if (idx >= 0 && norm.status === 'completed' && existing[idx].linkedExerciseId != null) {
+    return db.commitWorkout(norm, {
+      date: norm.date, minutes: norm.minutes, kcalBurned: norm.kcalBurned,
+      note: '训练完成：' + norm.planName,
+    }, existing[idx]);
+  }
   const next = existing.slice();
   if (idx >= 0) next[idx] = norm;
   else next.unshift(norm);
   await db.setMeta(WORKOUT_SESSIONS_KEY, next);
-  // 若已完成且修改了时长/消耗，同步更新关联的运动记录（防双记）
-  if (norm.status === 'completed' && norm.linkedExerciseId != null) {
-    const linked = await db.get('exercises', Number(norm.linkedExerciseId)).catch(() => null);
-    if (linked) {
-      await db.put('exercises', {
-        ...linked,
-        date: norm.date,
-        minutes: norm.minutes,
-        kcalBurned: norm.kcalBurned,
-        note: `训练完成：${norm.planName}`,
-      });
-    }
-  }
   return norm;
 }
 
@@ -537,7 +574,7 @@ export async function startQuickWorkout(exerciseId, date) {
 
 /** 幂等完成训练：重复点击只写入一次关联的 exercises 记录，绝不双计消耗（C04）。 */
 const completingSessions = new Set();
-export async function completeWorkout(sessionId, { note } = {}) {
+export async function completeWorkout(sessionId, { note, minutes } = {}) {
   if (completingSessions.has(sessionId)) {
     const cur = (await getWorkoutSessions()).find((s) => s.id === sessionId);
     return { session: cur || null, alreadyCompleted: true };
@@ -549,27 +586,26 @@ export async function completeWorkout(sessionId, { note } = {}) {
     if (!target) throw new Error('训练会话不存在');
     const latestWeight = await latestWeightOnOrBefore(target.date).catch(() => null);
     const weightKg = latestWeight && Number(latestWeight.weightKg) > 0 ? Number(latestWeight.weightKg) : 65;
-    const res = buildCompletedSession(note !== undefined ? { ...target, note } : target, { weightKg });
+    const res = buildCompletedSession(note !== undefined ? { ...target, note } : target, { weightKg, minutes });
     if (res.alreadyCompleted) return res;
 
-    let linkedExerciseId = res.session.linkedExerciseId;
-    if (linkedExerciseId == null) {
-      linkedExerciseId = await logExercise({
-        date: res.session.date,
-        type: 'strength',
-        minutes: res.session.minutes,
-        kcalBurned: res.session.kcalBurned,
-        note: `训练完成：${res.session.planName}`,
-      });
-    }
-    const finalSession = { ...res.session, linkedExerciseId: Number(linkedExerciseId) };
-    const next = existing.map((s) => (s.id === sessionId ? finalSession : s));
-    await db.setMeta(WORKOUT_SESSIONS_KEY, next);
-    await clearRestTimer();
+    const snapshot = await snapshotFor(res.session.date);
+    const finalSession = await db.commitWorkout(res.session, {
+      date: res.session.date, minutes: res.session.minutes, kcalBurned: res.session.kcalBurned,
+      note: '训练完成：' + res.session.planName,
+    }, target, snapshot);
     return { session: finalSession, alreadyCompleted: false, summary: res.summary };
   } finally {
     completingSessions.delete(sessionId);
   }
+}
+
+export async function adjustWorkoutMinutes(sessionId, minutes) {
+  const target = (await getWorkoutSessions()).find(s => s.id === sessionId);
+  if (!target) throw new Error('训练会话不存在');
+  const weight = await latestWeightOnOrBefore(target.date);
+  const updated = correctWorkoutDuration(target, minutes, weight?.weightKg);
+  return db.commitWorkout(updated, { minutes: updated.minutes, kcalBurned: updated.kcalBurned }, target);
 }
 
 export async function abandonWorkout(sessionId) {
@@ -613,15 +649,15 @@ export async function clearRestTimer() {
  * 手机端双击保存会让两条写并发跑同一段「查不到 -> add」，第二条撞 ConstraintError；
  * 这里重读一次把 id 带上再覆盖，用户看到的只是「保存成功」。
  */
-async function upsertByDate(storeName, date, build) {
+async function upsertByDate(storeName, date, build, snapshot = null) {
   const existing = await db.getOneByIndex(storeName, 'by_date', date);
   const record = build(existing);
   try {
-    await db.put(storeName, record);
+    await db.put(storeName, record, snapshot);
   } catch (err) {
     const again = await db.getOneByIndex(storeName, 'by_date', date);
     if (!again) throw err;
-    await db.put(storeName, build(again));
+    await db.put(storeName, build(again), snapshot);
   }
 }
 
@@ -640,7 +676,7 @@ export async function logWeight({ date, weightKg, bodyFatPct, note } = {}) {
     if (!record) throw new Error('体重数据无效：请填写大于 0 的数值');
     if (existing) record.id = existing.id;
     return record;
-  });
+  }, await snapshotFor(targetDate, Number(weightKg)));
 }
 
 export async function deleteWeight(date) {
@@ -671,7 +707,7 @@ export async function logMeal({ date, slot, items, photoId, source, rawAiText } 
     createdAt: Date.now(),
   });
   if (!record) throw new Error('饮食记录日期无效');
-  return db.put('meals', record);
+  return db.put('meals', record, await snapshotFor(record.date));
 }
 
 export async function updateMeal(id, patch = {}) {
@@ -686,7 +722,7 @@ export async function updateMeal(id, patch = {}) {
     createdAt: existing.createdAt,
   });
   if (!record) throw new Error('饮食记录更新失败：参数无效');
-  await db.put('meals', record);
+  await db.put('meals', record, await snapshotFor(record.date));
 }
 
 export async function deleteMeal(id) {
@@ -785,7 +821,7 @@ export async function logExercise({ date, type, minutes, kcalBurned, note, inten
     createdAt: Date.now(),
   });
   if (!record) throw new Error('运动记录日期无效');
-  return db.put('exercises', record);
+  return db.put('exercises', record, await snapshotFor(record.date));
 }
 
 export async function deleteExercise(id) {
@@ -825,6 +861,7 @@ async function writeWater(targetDate, value) {
   }
   await upsertByDate('waters', targetDate, (existing) =>
     normalizeRecord('waters', { date: targetDate, ml: value, id: existing?.id }),
+    await snapshotFor(targetDate),
   );
 }
 
@@ -983,9 +1020,27 @@ export async function exportJSON() {
   return result;
 }
 
-export async function importJSON(obj, mode = 'merge') {
+export async function previewImport(obj, mode = 'merge') {
+  const owner = db.getDbName();
+  const current = await db.dumpAll();
+  const { summary } = db.planRestore(obj, mode, current);
+  return { summary, owner, mode, checksum: syncDigestOf(current).checksum };
+}
+
+export async function importJSON(obj, mode = 'merge', preview = null) {
   if (!obj || typeof obj !== 'object') throw new Error('导入失败：文件内容不是合法的 JSON 对象');
-  return db.loadAll(obj, mode === 'replace' ? 'replace' : 'merge');
+  if (preview && (preview.mode !== mode || preview.owner !== db.getDbName())) throw new Error('账号或模式已变化，请重新预览');
+  return db.loadAll(obj, mode === 'replace' ? 'replace' : 'merge', {
+    strict: true, backup: true, expectedChecksum: preview?.checksum,
+  });
+}
+
+export async function lastImportTime() {
+  return (await db.getMeta('restorePoint'))?.savedAt || null;
+}
+
+export async function undoImport() {
+  return db.loadAll(null, 'replace', { strict: true, backup: true, undo: true });
 }
 
 export async function exportCSV() {

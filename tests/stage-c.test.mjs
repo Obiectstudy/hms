@@ -8,6 +8,9 @@ import {
   duplicatePlan,
   movePlanOrder,
   createSessionFromPlan,
+  buildCompletedSession,
+  toggleWorkoutPause,
+  workoutElapsedMinutes,
   computeRestRemaining,
   createRestTimer,
   extendRestTimer,
@@ -23,6 +26,7 @@ import { localDateStr } from '../js/nutrition.js';
 
 function makeFakeIdb() {
   const dbs = new Map();
+  let failStore = null;
   const clone = (v) => (v === undefined ? undefined : structuredClone(v));
   const ensure = (n) => { if (!dbs.has(n)) dbs.set(n, { stores: new Map(), seq: new Map() }); return dbs.get(n); };
   const reqOf = (fn) => { const r = { result: undefined, error: null, onsuccess: null, onerror: null }; queueMicrotask(() => fn(r)); return r; };
@@ -30,7 +34,11 @@ function makeFakeIdb() {
     const m = dbRec.stores.get(name);
     const fin = (cb) => {
       tx._p += 1;
-      return reqOf((r) => { try { r.result = cb(); r.onsuccess?.(); } catch (e) { r.error = e; r.onerror?.(); tx.onerror?.(); } finally { tx._p -= 1; tx._c(); } });
+      return reqOf((r) => {
+        try { if (!tx.aborted) { r.result = cb(); r.onsuccess?.(); } }
+        catch (e) { r.error = tx.error = e; r.onerror?.(); tx.onerror?.(); tx.abort(); }
+        finally { tx._p -= 1; tx._c(); }
+      });
     };
     return {
       createIndex(k, p, o) { m.idx.set(k, { p, u: Boolean(o?.unique) }); },
@@ -41,12 +49,18 @@ function makeFakeIdb() {
       get: (k) => fin(() => (m.data.has(k) ? clone(m.data.get(k)) : undefined)),
       getAll: () => fin(() => [...m.data.values()].map(clone)),
       count: () => fin(() => m.data.size),
-      put: (o) => fin(() => { const rec = clone(o); if (m.ai && rec[m.kp] == null) { const nx = (dbRec.seq.get(name) || 0) + 1; dbRec.seq.set(name, nx); rec[m.kp] = nx; } m.data.set(rec[m.kp], rec); return rec[m.kp]; }),
+      put: (o) => fin(() => {
+        if (failStore === name) {
+          failStore = null;
+          throw new DOMException('full', 'QuotaExceededError');
+        }
+        const rec = clone(o); if (m.ai && rec[m.kp] == null) { const nx = (dbRec.seq.get(name) || 0) + 1; dbRec.seq.set(name, nx); rec[m.kp] = nx; } m.data.set(rec[m.kp], rec); return rec[m.kp]; }),
       delete: (k) => fin(() => { m.data.delete(k); }),
       clear: () => fin(() => { m.data.clear(); }),
     };
   };
   return {
+    failNextPut(name) { failStore = name; },
     open: (n) => {
       const r = { result: null, onsuccess: null, onupgradeneeded: null };
       queueMicrotask(() => {
@@ -54,7 +68,30 @@ function makeFakeIdb() {
         r.result = {
           objectStoreNames: { contains: (k) => dbRec.stores.has(k) },
           createObjectStore: (k, o = {}) => { dbRec.stores.set(k, { kp: o.keyPath, ai: Boolean(o.autoIncrement), data: new Map(), idx: new Map() }); return osOf(dbRec, k, { _p: 0, _c() {} }); },
-          transaction: () => { const tx = { _p: 0, _d: false, oncomplete: null, onerror: null, objectStore: (k) => osOf(dbRec, k, tx), _c() { if (!tx._d && tx._p === 0) { tx._d = true; queueMicrotask(() => tx.oncomplete?.()); } } }; queueMicrotask(() => tx._c()); return tx; },
+          transaction: (names, mode) => {
+            const before = mode === 'readwrite' ? clone(dbRec) : null;
+            const tx = {
+              _p: 0, _d: false, oncomplete: null, onerror: null,
+              objectStore: (k) => {
+                assert.ok([names].flat().includes(k), '事务缺少表 ' + k);
+                return osOf(dbRec, k, tx);
+              },
+              abort() {
+                if (tx.aborted) return;
+                tx.aborted = true;
+                if (before) Object.assign(dbRec, before);
+                queueMicrotask(() => tx.onabort?.());
+              },
+              _c() {
+                if (!tx.aborted && !tx._d && tx._p === 0) {
+                  tx._d = true;
+                  queueMicrotask(() => tx.oncomplete?.());
+                }
+              },
+            };
+            queueMicrotask(() => tx._c());
+            return tx;
+          },
           close() {},
         };
         if (isNew) r.onupgradeneeded?.();
@@ -84,7 +121,7 @@ export async function run() {
   const failures = [];
   let passed = 0;
   const check = async (name, fn) => {
-    try { await fn(); passed += 1; } catch (err) { failures.push({ name, error: String(err && err.stack || err).split('\n')[0] }); }
+    try { await fn(); passed += 1; } catch (err) { failures.push({ name, error: String(err && err.stack || err) }); }
   };
 
   await check('C01: migrateTrainingPayload 幂等升级并保留未知字段', () => {
@@ -160,6 +197,135 @@ export async function run() {
     const stats = computeWeeklyTrainingStats(sessions, { fromDate: '2026-12-20', toDate: '2026-12-23' });
     assert.equal(stats.sessionsCount, 1);
     assert.equal(stats.totalVolume, 500);
+  });
+
+  await check('2.3.4 空训练、热身、无重量、无次数和无秒数均不入账', async () => {
+    await withEnv(async () => {
+      const session = await store.startQuickWorkout('barbell-bench-press');
+      await assert.rejects(store.completeWorkout(session.id), /有效组/);
+      const item = session.items[0];
+      for (const [mode, set] of [['weight', { reps: 5 }], ['weight', { weightKg: 10 }], ['bodyweight', {}], ['timed', {}],
+        ['timed', { seconds: 60, warmup: true }]]) {
+        item.mode = mode;
+        item.sets = [{ ...set, done: true }];
+        await store.saveWorkoutSession(session);
+        await assert.rejects(store.completeWorkout(session.id), /有效组|检查/);
+      }
+      assert.equal((await db.getAll('exercises')).length, 0);
+      assert.equal((await store.getActiveWorkoutSession()).id, session.id);
+    });
+  });
+
+  await check('2.3.4 十二小时草稿拒绝自动计入消耗，扣除多次暂停和未恢复的时间', () => {
+    const start = Date.now() - 720 * 60000;
+    const at = n => start + n * 60000;
+    const draft = { startedAt: start, items: [{ exerciseId: 'test', mode: 'timed', sets: [{ done: true, seconds: 45 }] }] };
+    assert.throws(() => buildCompletedSession(draft, { now: at(720) }), /3 小时/);
+    for (const minutes of [0, -1, 1.5, 1441, NaN]) assert.throws(() => buildCompletedSession(draft, { minutes }), /整数/);
+    let paused = toggleWorkoutPause(draft, at(10));
+    assert.equal(workoutElapsedMinutes(paused, at(200)), 10);
+    paused = toggleWorkoutPause(JSON.parse(JSON.stringify(paused)), at(690));
+    paused = toggleWorkoutPause(paused, at(710));
+    const result = buildCompletedSession(paused, { now: at(720) }).session;
+    assert.equal(result.minutes, 30);
+    assert.equal(result.kcalBurned, buildCompletedSession(draft, { minutes: 30 }).session.kcalBurned);
+    assert.equal(workoutElapsedMinutes(result, at(730)), 30);
+  });
+
+  await check('2.3.4 纠正训练时长同时更新同一条消耗，再次完成不增记', async () => {
+    await withEnv(async () => {
+      const s = await store.startQuickWorkout('barbell-bench-press');
+      s.items[0].sets = [{ weightKg: 50, reps: 10, done: true, seconds: 60 }];
+      s.startedAt -= 12 * 3600000;
+      await store.saveWorkoutSession(s);
+      await assert.rejects(store.completeWorkout(s.id), /3 小时/);
+      const first = await store.completeWorkout(s.id, { minutes: 45 });
+      const changed = await store.adjustWorkoutMinutes(s.id, 20);
+      assert.ok(changed.kcalBurned < first.session.kcalBurned);
+      assert.equal((await store.completeWorkout(s.id)).session.minutes, 20);
+      const rows = await db.getAll('exercises');
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].id, first.session.linkedExerciseId);
+      assert.equal(rows[0].minutes, 20);
+      assert.equal(rows[0].kcalBurned, changed.kcalBurned);
+    });
+  });
+
+  await check('2.3.4 同一份蛋白质目标，改比例与补记不改变既往快照', async () => {
+    await withEnv(async () => {
+      const day = '2020-12-01';
+      await store.logWeight({ date: '2020-11-01', weightKg: 70 });
+      const auto = { goalKind: 'cut', calorieTarget: 2000, proteinGPerKg: 1.4, proteinPct: 25, fatPct: 25, carbPct: 50, waterMl: 2000 };
+      await store.saveGoals(auto);
+      assert.equal((await store.currentDailyTargets()).protein.g, 98);
+      await store.setWater(day, 2000);
+      await store.saveGoals({ ...auto, macroMode: 'manual', waterMl: 2500 });
+      await store.setWater(day, 2200);
+      assert.equal((await store.currentDailyTargets()).protein.g, 125);
+      assert.equal((await store.currentDailyTargets(day)).protein.g, 98);
+      assert.equal((await store.getGoalSnapshots())[day].water.ml, 2000);
+      assert.equal((await store.exportJSON()).meta.goalSnapshots[day].protein.g, 98);
+    });
+  });
+
+  await check('2.3.4 覆盖预览不写入，坏备份和同步期间新增数据均不覆盖，成功后能撤销', async () => {
+    await withEnv(async () => {
+      await store.saveSettings({ apiKey: 'device-only', weightUnit: 'jin' });
+      await store.logWeight({ date: '2020-12-01', weightKg: 70 });
+      const incoming = { app: 'hms', weights: [], waters: [{ date: '2020-12-03', ml: 250 }], meals: [], exercises: [],
+        meta: { settings: { apiKey: 'incoming', weightUnit: 'kg' } } };
+      const preview = await store.previewImport(incoming, 'replace');
+      assert.ok(preview.summary.some(line => line.includes('1 → 0')));
+      assert.equal((await db.getAll('weights')).length, 1);
+      await assert.rejects(store.importJSON({ weights: [] }, 'replace'), /数据表/);
+      await assert.rejects(store.importJSON({ ...incoming, waters: [{ date: 'bad' }] }, 'replace'), /无效/);
+      await assert.rejects(db.loadAll(incoming, 'replace', { expectedChecksum: 'stale' }), /新记录/);
+      assert.equal(await store.lastImportTime(), null);
+      await db.setMeta('updatedSincePreview', 1);
+      await assert.rejects(store.importJSON(incoming, 'replace', preview), /请重新核对/);
+      assert.equal((await db.getAll('weights')).length, 1);
+      await store.importJSON(incoming, 'replace', await store.previewImport(incoming, 'replace'));
+      assert.equal((await db.getAll('weights')).length, 0);
+      assert.equal((await db.getAll('waters')).length, 1);
+      assert.equal((await store.getSettings()).apiKey, 'device-only');
+      assert.ok((await store.lastImportTime()) > 0);
+      assert.ok(!JSON.stringify(await db.getMeta('restorePoint')).includes('device-only'));
+      assert.ok(!('restorePoint' in (await store.exportJSON()).meta));
+      await store.undoImport();
+      assert.equal((await db.getAll('weights'))[0].weightKg, 70);
+      assert.equal((await db.getAll('waters')).length, 0);
+      assert.equal((await store.getSettings()).weightUnit, 'jin');
+      assert.equal((await store.getSettings()).apiKey, 'device-only');
+    });
+  });
+
+  await check('2.3.4 写入中途空间不足，覆盖和训练结算分别回滚，重试不重复记账', async () => {
+    await withEnv(async () => {
+      await store.logWeight({ date: '2020-11-01', weightKg: 70 });
+      await store.setWater('2020-11-01', 500);
+      const before = await db.dumpAll();
+      const payload = { weights: [], meals: [], exercises: [], waters: [{ date: '2020-11-03', ml: 999 }] };
+      globalThis.indexedDB.failNextPut('waters');
+      await assert.rejects(store.importJSON(payload, 'replace'), /空间不足/);
+      const after = await db.dumpAll();
+      assert.deepEqual(after.weights, before.weights);
+      assert.deepEqual(after.waters, before.waters);
+      assert.deepEqual(after.meta, before.meta);
+      assert.equal(await store.lastImportTime(), null);
+      const s = await store.startQuickWorkout('barbell-bench-press');
+      s.items[0].sets = [{ weightKg: 20, reps: 5, done: true }];
+      await store.saveWorkoutSession(s);
+      globalThis.indexedDB.failNextPut('exercises');
+      await assert.rejects(store.completeWorkout(s.id, { minutes: 20 }), /空间不足/);
+      assert.equal((await db.getAll('exercises')).length, 0);
+      assert.equal((await store.getActiveWorkoutSession()).id, s.id);
+      await store.completeWorkout(s.id, { minutes: 20 });
+      assert.equal((await db.getAll('exercises')).length, 1);
+      globalThis.indexedDB.failNextPut('meta');
+      await assert.rejects(store.adjustWorkoutMinutes(s.id, 40), /空间不足/);
+      assert.equal((await db.getAll('exercises'))[0].minutes, 20);
+      assert.equal((await store.getWorkoutSessions())[0].minutes, 20);
+    });
   });
 
   return { passed, failed: failures.length, failures };

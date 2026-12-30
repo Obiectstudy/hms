@@ -65,6 +65,7 @@ function fromApiError(err) {
     const name = err.cause.name ? String(err.cause.name) : '';
     return failure('network', name === 'TimeoutError' || name === 'AbortError' ? TIMEOUT : NETWORK);
   }
+  if (status === 401) return failure('unauthorized', body?.message, { status });
   // 非 JSON / 不是对象（cloud-api 记为 bad-response，body 为空）→ 界面只认 network。
   if (!body || typeof body !== 'object' || Array.isArray(body)) return failure('network', '', { status });
   const error = trimmed(body.error) || 'server-error';

@@ -44,7 +44,7 @@ function dateList(fromDate, toDate) {
 }
 
 /** 计算截至某日的连续记录天数（饮食/饮水/体重/运动任一项有效即算一天）。 */
-export function computeStreak(rowsByDate, throughDate, maxLookback = 60) {
+export function computeStreak(rowsByDate, throughDate, maxLookback = rowsByDate.size) {
   let streak = 0;
   let cur = throughDate;
   for (let i = 0; i < maxLookback && cur; i += 1) {
@@ -57,6 +57,27 @@ export function computeStreak(rowsByDate, throughDate, maxLookback = 60) {
   return streak;
 }
 
+// 只有连续记录一直延伸至查询起点时才向前读。每批 56 天，遇到第一处空白即停。
+export async function readStreak(throughDate, loadRange) {
+  let end = throughDate, total = 0;
+  while (end) {
+    const start = addDays(end, -55);
+    if (!start) break;
+    const rows = await loadRange(start, end);
+    const count = computeStreak(new Map(rows.map(row => [row.date, row])), end, 56);
+    total += count;
+    if (count !== 56) break;
+    end = addDays(start, -1);
+  }
+  return total;
+}
+
+export function targetsOn(date, today, snapshots, current) {
+  if (date >= today) return current;
+  const past = snapshots?.[date] || snapshots?.baseline;
+  return past?.calorieTarget > 0 && past.protein?.g > 0 && past.water?.ml > 0 ? past : current;
+}
+
 /**
  * 聚合单周（周一至周日）报告。
  * 未结束周按 today 截断，并标注 isPartial=true 与 effectiveEndDate 以便上周同期比较。
@@ -65,6 +86,7 @@ export function computeWeeklyReport({
   rows = [],
   sessions = [],
   goals = {},
+  snapshots = {},
   weekStart,
   today = localDateStr(),
   maxDays = null,
@@ -83,13 +105,14 @@ export function computeWeeklyReport({
   const calorieTarget = Math.max(1, num(goals.calorieTarget, 1800));
   const proteinTarget = Math.max(
     1,
-    num(goals.proteinG) || targetMacros(calorieTarget, {
+    num(goals.protein?.g) || num(goals.proteinG) || targetMacros(calorieTarget, {
       carb: num(goals.carbPct, 50),
       protein: num(goals.proteinPct, 20),
       fat: num(goals.fatPct, 30),
     }).protein || 65,
   );
-  const waterTarget = Math.max(1, num(goals.waterMl, 2000));
+  const waterTarget = Math.max(1, num(goals.water?.ml ?? goals.waterMl, 2000));
+  let fallbackDays = 0;
 
   let intakeSum = 0;
   let intakeDays = 0;
@@ -110,15 +133,19 @@ export function computeWeeklyReport({
     const burned = r ? num(r.burned) : 0;
     const weightKg = r && r.weightKg != null && num(r.weightKg) > 0 ? round1(num(r.weightKg)) : null;
     const hasIntake = kcal > 0;
+    const target = targetsOn(date, today, snapshots, goals);
+    const proteinGoal = num(target.protein?.g, proteinTarget);
+    const waterGoal = num(target.water?.ml, waterTarget);
+    if ((hasIntake || water > 0) && date < today && (!snapshots[date] || target.estimated)) fallbackDays++;
     if (hasIntake) {
       intakeSum += kcal;
       intakeDays += 1;
       proteinDays += 1;
-      if (protein >= proteinTarget * 0.9) proteinHitDays += 1;
+      if (protein >= proteinGoal) proteinHitDays += 1;
     }
     if (water > 0) {
       waterDays += 1;
-      if (water >= waterTarget) waterHitDays += 1;
+      if (water >= waterGoal) waterHitDays += 1;
     }
     if (weightKg != null) {
       weightSum += weightKg;
@@ -127,7 +154,7 @@ export function computeWeeklyReport({
     if (burned > 0) burnedSum += burned;
     const recorded = hasIntake || water > 0 || burned > 0 || weightKg != null;
     if (recorded) activeDays += 1;
-    return { date, kcal: Math.round(kcal), protein: round1(protein), carb: round1(r ? num(r.carb) : 0), fat: round1(r ? num(r.fat) : 0), water: Math.round(water), burned: Math.round(burned), weightKg, recorded };
+    return { date, proteinGoal, waterGoal, kcal: Math.round(kcal), protein: round1(protein), carb: round1(r ? num(r.carb) : 0), fat: round1(r ? num(r.fat) : 0), water: Math.round(water), burned: Math.round(burned), weightKg, recorded };
   });
 
   const validSessions = (Array.isArray(sessions) ? sessions : []).filter((s) => (
@@ -144,7 +171,9 @@ export function computeWeeklyReport({
     isPartial,
     isFutureWeek,
     goalsUsed: { calorieTarget: Math.round(calorieTarget), proteinTarget: round1(proteinTarget), waterTarget: Math.round(waterTarget) },
-    goalsNote: '达标率按当前目标回算（历史未单独冻结旧目标）',
+    goalsNote: fallbackDays
+      ? '按当日目标的 100% 统计，其中 ' + fallbackDays + ' 天缺少原始目标，使用估算值。'
+      : '蛋白质和饮水达到当日目标的 100% 计为达标。',
     avgIntakeKcal: intakeDays > 0 ? Math.round(intakeSum / intakeDays) : null,
     intakeDays,
     proteinHitDays,
@@ -213,7 +242,7 @@ export function generateReportInsights(report, prevReport) {
   }
 
   if (report.waterDays > 0) {
-    lines.push(`饮水有效记录 ${report.waterDays}/${report.elapsedDays} 天，达标 ${report.waterHitDays}/${report.waterDays} 天（当前目标 ${report.goalsUsed.waterTarget} ml/天）。`);
+    lines.push(`饮水有效记录 ${report.waterDays}/${report.elapsedDays} 天，达标 ${report.waterHitDays}/${report.waterDays} 天（按当日目标）。`);
   } else {
     lines.push(`饮水暂无记录（0/${report.elapsedDays} 天）。`);
   }

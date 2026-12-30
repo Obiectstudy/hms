@@ -709,7 +709,7 @@ export async function decodePayloadFromCloud(payload, options) {
 export const CONFLICT_BACKUP_KEY = 'conflictBackup';
 
 /** 每次同步都会变、但内容上不该算「本机改动」的 meta 键；规则必须与 store.getSyncPayload 一致。 */
-export const SYNC_VOLATILE_META_KEYS = ['syncState', 'lastExportedAt', 'waterHistory', 'activeRestTimer'];
+export const SYNC_VOLATILE_META_KEYS = ['syncState', 'lastExportedAt', 'waterHistory', 'activeRestTimer', 'conflictBackup', 'restorePoint'];
 
 /**
  * 把 db.dumpAll() 的输出折成与 store.getSyncPayload() 完全同形的数据体，并给出校验和。
@@ -764,13 +764,20 @@ function safeRev(value) {
  */
 export async function runSyncOnce(options = {}) {
   const finish = options.storage?.beginSync?.();
-  const result = await syncSnapshot(options);
+  let result;
+  try {
+    result = await syncSnapshot(options);
+  } catch (err) {
+    result = failed('failed', 'local-error', reasonOf(err));
+  }
+  if (result.error === 'unauthorized') options.onUnauthorized?.(options.accountId, options.token);
   finish?.(result);
   return result;
 }
 
 async function syncSnapshot({
   accountId, transport, token, now, storage, compressor, limitBytes, compressMinBytes,
+  isCurrent = () => true, confirmConflict,
 } = {}) {
   const clock = typeof now === 'function' ? now : () => Date.now();
   const missing = missingMethods(storage, SYNC_STORAGE_METHODS);
@@ -783,6 +790,8 @@ async function syncSnapshot({
   const auth = typeof token === 'string' ? token.trim() : '';
   if (!auth) return failed('failed', 'unauthorized', '还没登录：请先用云账号登录，再同步');
 
+  const changed = () => failed('failed', 'context-changed', '账号或登录状态已变化，请在当前账号重新同步');
+  if (!isCurrent()) return changed();
   // 1) 本机：内容 + 上次成功的锚点。localDump 留的是原始 dump（可能含密钥）：
   //    digest 已经剥过密钥（进云端的是它），合并远端时还要用原始那份把本机设置取回来。
   let digest;
@@ -803,12 +812,14 @@ async function syncSnapshot({
   //    上传撞上 409 时会给出明确中文，本机数据一个字节都不会动。
   let remote = null;
   try {
+    if (!isCurrent()) return changed();
     remote = await transport.pull({ token: auth });
   } catch (error) {
+    if (error?.status === 401) return failed('failed', 'unauthorized', '登录已失效，请重新登录', localRev);
     return failed('failed', 'network', `无法连接云端：${reasonOf(error)}`, localRev);
   }
   if (!remote || remote.ok !== true) {
-    return failed('failed', remote?.error ?? 'network', remote?.message || '拉取云端数据失败', localRev);
+    return failed('failed', remote?.status === 401 ? 'unauthorized' : (remote?.error ?? 'network'), remote?.message || '拉取云端数据失败', localRev);
   }
   // 2b) 压缩快照（{ __gz }）先解出来再参与决策；解不出来就明确报错并原样保留本机数据，
   //     绝不把认不出的东西当数据写进本机（老快照没有标记，原样通过）。
@@ -853,8 +864,10 @@ async function syncSnapshot({
     }
     let pushed = null;
     try {
+      if (!isCurrent()) return changed();
       pushed = await transport.push({ token: auth, baseRev: localRev, payload: upload.payload });
     } catch (error) {
+      if (error?.status === 401) return failed('push', 'unauthorized', '登录已失效，请重新登录', localRev);
       return failed('push', 'network', `上传失败：${reasonOf(error)}`, localRev);
     }
     if (!pushed || pushed.ok !== true) {
@@ -865,11 +878,12 @@ async function syncSnapshot({
           action: 'push',
           error: 'rev-conflict',
           rev: serverRev,
-          message: `云端已有更新（rev ${serverRev}），本机改动还没上传：再点一次「立即同步」会先把本机数据存成冲突副本，再拉取云端`,
+          message: `云端已有更新（rev ${serverRev}），本机改动还没上传：再点「立即同步」可选择保留本机，或保存冲突副本后拉取云端`,
         };
       }
-      return failed('push', pushed?.error ?? 'network', pushed?.message || '上传失败', serverRev);
+      return failed('push', pushed?.status === 401 ? 'unauthorized' : (pushed?.error ?? 'network'), pushed?.message || '上传失败', serverRev);
     }
+    if (!isCurrent()) return changed();
     const nextRev = Number.isInteger(pushed.rev) && pushed.rev >= 0 ? pushed.rev : localRev + 1;
     const savedAt = clock();
     try {
@@ -885,6 +899,11 @@ async function syncSnapshot({
     if (!usableRemote) {
       return failed(plan.action, 'bad-remote', '云端快照无法识别（版本或字段不对），本机数据没有被改动', localRev);
     }
+    if (!isCurrent()) return changed();
+    if (plan.action === 'conflict-pull' && confirmConflict && !(await confirmConflict(usableRemote.rev))) {
+      return failed('conflict-pull', 'needs-confirmation', '两端都有改动，已保留本机数据。请在账号页确认后同步。', localRev);
+    }
+    if (!isCurrent()) return changed();
     let backupAt = null;
     if (plan.action === 'conflict-pull') {
       const backup = makeConflictBackup({ payload: digest.payload, savedAt: clock() });
@@ -898,7 +917,9 @@ async function syncSnapshot({
     // 应用到本机之前先合并：以远端为基准，但本机 settings 里的密钥原样留下（远端是被剥过的）
     const merged = mergeRemoteIntoLocal({ remote: usableRemote.payload, local: localDump });
     try {
-      await storage.loadAll(merged, 'replace');
+      if (!isCurrent()) return changed();
+      await storage.loadAll(merged, 'replace', { expectedChecksum: digest.checksum, isCurrent });
+      if (!isCurrent()) return changed();
     } catch (error) {
       return failed(plan.action, 'local-error', `写入云端数据失败：${reasonOf(error)}`, localRev);
     }
@@ -911,6 +932,7 @@ async function syncSnapshot({
     }
     const savedAt = Number(usableRemote.savedAt) > 0 ? usableRemote.savedAt : clock();
     try {
+      if (!isCurrent()) return changed();
       await storage.setSyncState({ rev: usableRemote.rev, savedAt, checksum: appliedChecksum });
     } catch (error) {
       return failed(plan.action, 'local-error', `云端数据已写入本机，但同步锚点没保存：${reasonOf(error)}`, usableRemote.rev);
@@ -928,6 +950,7 @@ async function syncSnapshot({
     };
   }
 
+  if (!isCurrent()) return changed();
   // 4c) 两边一致：只把 savedAt 记成「刚确认过」
   const savedAt = clock();
   try {

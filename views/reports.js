@@ -4,22 +4,22 @@
 import { el, clear, emptyState, fmtDateCN, fmtKcal, fmt1 } from '../js/ui.js';
 import { localDateStr, daysAgo, kgToUnit, weightUnitLabel } from '../js/nutrition.js';
 import {
-  weekRangeOf,
+  weekRangeOf, readStreak, targetsOn,
   shiftWeek,
   computeWeeklyReport,
   compareReports,
   buildTrendSeries,
   generateReportInsights,
 } from '../js/reports.js';
-import { rangeSummary, getGoals, getSettings, getWorkoutSessions } from '../js/store.js';
+import { rangeSummary, currentDailyTargets, getGoalSnapshots, getSettings, getWorkoutSessions } from '../js/store.js';
 
 export async function render(root) {
   const today = localDateStr();
   let weekStart = weekRangeOf(today).start;
   let trendDays = 7;
 
-  const [goals, settings, sessions] = await Promise.all([
-    getGoals(),
+  const [goals, snapshots, settings, sessions] = await Promise.all([
+    currentDailyTargets(), getGoalSnapshots(),
     getSettings(),
     getWorkoutSessions().catch(() => []),
   ]);
@@ -46,16 +46,18 @@ export async function render(root) {
     const curRange = weekRangeOf(weekStart);
     const prevRange = weekRangeOf(prevStart);
     const through = curRange.end < today ? curRange.end : today;
-    const [rows, recent] = await Promise.all([
+    const [rows, recent, streak] = await Promise.all([
       rangeSummary(prevRange.start, through),
       trendDays === 30 ? rangeSummary(daysAgo(29), today) : null,
+      readStreak(through, rangeSummary),
     ]);
     if (token !== revision) return;
     clear(stage);
     detailBox.hidden = true;
-    const report = computeWeeklyReport({ rows, sessions, goals, weekStart: curRange.start, today });
+    const report = computeWeeklyReport({ rows, sessions, goals, snapshots, weekStart: curRange.start, today });
+    report.streakDays = streak;
     const prevReport = computeWeeklyReport({
-      rows, sessions, goals, weekStart: prevRange.start, today,
+      rows, sessions, goals, snapshots, weekStart: prevRange.start, today,
       maxDays: report.isPartial ? report.elapsedDays : null,
     });
     const cmp = compareReports(report, prevReport);
@@ -122,6 +124,9 @@ export async function render(root) {
         el('div', { className: 'card__title', text: `${fmtDateCN(pt.date)} 明细` }),
         el('button', { className: 'btn btn--ghost btn--sm', type: 'button', text: '收起', onClick: () => { detailBox.hidden = true; } }),
       ));
+      const target = targetsOn(pt.date, today, snapshots, goals);
+      detailBox.appendChild(el('div', { className: 'muted', text:
+        (pt.date < today && (!snapshots[pt.date] || target.estimated) ? '估算基准' : '当日目标') + ' · ' + target.calorieTarget + ' kcal · 蛋白质 ' + target.protein.g + ' g · 饮水 ' + target.water.ml + ' ml' }));
       detailBox.appendChild(el('div', { className: 'grid-2' },
         el('div', { className: 'muted', text: `总摄入：${pt.kcal == null ? '无记录' : `${pt.kcal} kcal`}` }),
         el('div', { className: 'muted', text: `运动消耗：${pt.burned == null ? '无记录' : `${pt.burned} kcal`}` }),
@@ -142,7 +147,7 @@ export async function render(root) {
           el('span', { className: 'report-track' },
             el('span', { style: {
               height: pt.kcal != null ? `${pct}%` : '5px',
-              background: pt.kcal == null ? 'var(--ring-track)' : (pt.kcal > (goals.calorieTarget || 1800) ? 'var(--warn)' : 'var(--brand)'),
+              background: pt.kcal == null ? 'var(--ring-track)' : (pt.kcal > targetsOn(pt.date, today, snapshots, goals).calorieTarget ? 'var(--warn)' : 'var(--brand)'),
             } }),
           ),
           el('span', { text: pt.date.slice(-2) }),

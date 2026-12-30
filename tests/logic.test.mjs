@@ -3924,7 +3924,12 @@ async function testAccountsIsolation() {
       eq(dbA.stores.get('weights').get(1).weightKg, 70.5);
       eq(dbB.stores.get('weights').get(1).weightKg, 61);
       eq(dbB.stores.get('meals').data.size, 0);
-      eq(dbB.stores.get('meta').data.size, 0, 'B 的 meta 也是空的');
+      eq(dbB.stores.get('meta').data.size, 1, 'B 只有自己的目标快照');
+      const snapshotB = dbB.stores.get('meta').get('goalSnapshots').value;
+      eq(Object.keys(snapshotB).sort().join(), [date, 'baseline'].sort().join());
+      ok(snapshotB.baseline.protein.g > 0);
+      ok(snapshotB[date].protein.g !== dbA.stores.get('meta').get('goalSnapshots').value[date].protein.g,
+        '两个账号按各自体重计算目标，不共享历史');
     });
   });
 

@@ -189,7 +189,7 @@ export function movePlanOrder(plans, planId, dir) {
 const SET_KEYS = new Set(['id', 'index', 'warmup', 'weightKg', 'reps', 'seconds', 'done', 'completedAt']);
 const SESSION_ITEM_KEYS = new Set(['id', 'exerciseId', 'name', 'mode', 'restSec', 'sets', 'note']);
 const SESSION_KEYS = new Set([
-  'id', 'planId', 'planName', 'date', 'startedAt', 'endedAt', 'status',
+  'id', 'planId', 'planName', 'date', 'startedAt', 'endedAt', 'status', 'pausedAt', 'pausedMs',
   'minutes', 'kcalBurned', 'linkedExerciseId', 'note', 'items', 'updatedAt', 'deletedAt',
 ]);
 
@@ -243,6 +243,8 @@ export function normalizeWorkoutSession(raw, now = Date.now()) {
     planName: txt(raw.planName) || '自由训练',
     date,
     startedAt: num(raw.startedAt, now) || now,
+    pausedAt: status === 'in_progress' && num(raw.pausedAt, 0) > 0 ? Number(raw.pausedAt) : null,
+    pausedMs: Math.max(0, num(raw.pausedMs, 0)),
     endedAt: raw.endedAt ? num(raw.endedAt, 0) || null : null,
     status,
     minutes: Math.max(0, round1(num(raw.minutes, 0))),
@@ -376,6 +378,28 @@ export function lastPerformanceForExercise(sessions, exerciseId) {
 
 // ---------- C04 · 完成摘要（幂等） ----------
 
+export const LONG_WORKOUT_MINUTES = 180;
+
+export function workoutElapsedMinutes(session, now = Date.now()) {
+  const end = Math.min(session.pausedAt || session.endedAt || now, now);
+  return Math.max(1, Math.round((end - session.startedAt - (session.pausedMs || 0)) / 60000));
+}
+
+export function toggleWorkoutPause(session, now = Date.now()) {
+  const s = normalizeWorkoutSession(session, now);
+  if (!s || s.status !== 'in_progress' || s.deletedAt) throw new Error('训练已结束');
+  if (s.pausedAt) {
+    s.pausedMs += Math.max(0, now - s.pausedAt);
+    s.pausedAt = null;
+  } else s.pausedAt = now;
+  return { ...s, updatedAt: now };
+}
+
+export function validWorkoutSet(item, set) {
+  return item.mode === 'timed' ? set.seconds > 0
+    : set.reps > 0 && (item.mode !== 'weight' || set.weightKg > 0);
+}
+
 export function sessionSummary(session) {
   const s = normalizeWorkoutSession(session);
   if (!s) return { completedSets: 0, effectiveSets: 0, warmupSets: 0, totalReps: 0, totalSeconds: 0, totalVolume: 0, byGroup: {} };
@@ -390,7 +414,7 @@ export function sessionSummary(session) {
     const ex = exerciseById(item.exerciseId);
     const group = ex ? ex.group : '其他';
     for (const st of item.sets) {
-      if (!st.done) continue;
+      if (!st.done || !validWorkoutSet(item, st)) continue;
       completedSets += 1;
       if (st.warmup) { warmupSets += 1; continue; }
       effectiveSets += 1;
@@ -412,27 +436,35 @@ export function sessionSummary(session) {
   };
 }
 
-/** 幂等计算完成态会话（重复完成不会重复改时间或重复生成运动记录）。 */
-export function buildCompletedSession(session, { now = Date.now(), weightKg = 65 } = {}) {
+function durationFields(minutes, weightKg) {
+  if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) throw new Error('请输入 1–1440 分钟的整数时长');
+  return { minutes, kcalBurned: estimateBurn({ type: 'strength', minutes, weightKg: num(weightKg, 65) || 65 }) };
+}
+
+export function correctWorkoutDuration(session, minutes, weightKg) {
+  if (session?.status !== 'completed' || session.deletedAt) throw new Error('找不到已完成的训练');
+  if (!sessionSummary(session).effectiveSets) throw new Error('该训练无有效组，请核对后删除误记记录');
+  return { ...session, ...durationFields(minutes, weightKg), updatedAt: Date.now() };
+}
+
+/** 重复完成保持原记录，过长草稿不能直接按墙钟时间计入消耗。 */
+export function buildCompletedSession(session, { now = Date.now(), weightKg = 65, minutes } = {}) {
   const s = normalizeWorkoutSession(session, now);
-  if (!s) throw new Error('训练会话无效');
-  if (s.status === 'completed') {
-    return { session: s, alreadyCompleted: true, summary: sessionSummary(s) };
+  if (!s || s.deletedAt || s.status === 'abandoned') throw new Error('训练会话无效');
+  const summary = sessionSummary(s);
+  if (s.status === 'completed') return { session: s, alreadyCompleted: true, summary };
+  if (s.items.some(item => item.sets.some(st => st.done && !validWorkoutSet(item, st)))) {
+    throw new Error('请检查已完成组的重量、次数或秒数');
   }
-  const endedAt = Math.max(s.startedAt, now);
-  const minutes = s.minutes > 0 ? s.minutes : Math.max(5, Math.round((endedAt - s.startedAt) / 60000));
-  const kcalBurned = s.kcalBurned > 0
-    ? s.kcalBurned
-    : estimateBurn({ type: 'strength', minutes, weightKg: num(weightKg, 65) || 65 });
+  if (!summary.effectiveSets) throw new Error('请至少完成一个有效组，热身组不计入');
+  const elapsed = workoutElapsedMinutes(s, now);
+  if (minutes === undefined && elapsed > LONG_WORKOUT_MINUTES) throw new Error('训练超过 3 小时，请填写实际训练时长');
   const completed = {
-    ...s,
-    status: 'completed',
-    endedAt,
-    minutes,
-    kcalBurned,
-    updatedAt: now,
+    ...s, ...durationFields(minutes === undefined ? elapsed : minutes, weightKg),
+    status: 'completed', endedAt: Math.max(s.startedAt, now), updatedAt: now,
+    pausedMs: s.pausedMs + (s.pausedAt ? Math.max(0, now - s.pausedAt) : 0), pausedAt: null,
   };
-  return { session: completed, alreadyCompleted: false, summary: sessionSummary(completed) };
+  return { session: completed, alreadyCompleted: false, summary };
 }
 
 // ---------- C05 · PR、肌群频次与训练量趋势 ----------

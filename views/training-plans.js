@@ -11,6 +11,10 @@ import {
   extendRestTimer,
   lastPerformanceForExercise,
   sessionSummary,
+  LONG_WORKOUT_MINUTES,
+  workoutElapsedMinutes,
+  toggleWorkoutPause,
+  validWorkoutSet,
   computePersonalRecords,
   computeWeeklyTrainingStats,
   inferExerciseMode,
@@ -28,6 +32,7 @@ import {
   startWorkoutFromPlan,
   startQuickWorkout,
   completeWorkout,
+  adjustWorkoutMinutes,
   abandonWorkout,
   deleteWorkoutSession,
   getRestTimer,
@@ -115,6 +120,24 @@ async function openPlanEditor(existingPlan, onSaved) {
   if (typeof onSaved === 'function') await onSaved();
 }
 
+async function askMinutes(session, editing = false) {
+  const elapsed = editing ? session.minutes : workoutElapsedMinutes(session);
+  const long = elapsed > LONG_WORKOUT_MINUTES;
+  const input = el('input', { className: 'input', type: 'number', inputmode: 'numeric',
+    value: long ? '' : String(elapsed), placeholder: '实际训练分钟数', attr: { min: '1', max: '1440', step: '1' } });
+  const accepted = await openSheet({
+    title: editing ? '修改训练时长' : '确认完成训练',
+    content: el('div', { className: 'col' },
+      el('div', { text: session.planName + ' · ' + sessionSummary(session).effectiveSets + ' 个有效组' }),
+      el('div', { className: 'muted', text: long
+        ? '记录时长 ' + elapsed + ' 分钟，超过 3 小时。请扣除离开或忘记结束的时间后手动填写。'
+        : '请核对实际训练时长。保存后将按此时长计算运动消耗。' }),
+      el('label', { className: 'field' }, el('span', { className: 'field__label', text: '实际时长（分钟）' }), input)),
+    actions: [{ text: editing ? '保存修改' : '确认完成', value: true, primary: true }, { text: '取消', value: null }],
+  });
+  return accepted ? Number(input.value) : null;
+}
+
 export async function render(root, context = {}) {
   stopTimerTick();
   const params = (typeof window !== 'undefined' && window.HMS && typeof window.HMS.getRouteParams === 'function')
@@ -123,7 +146,7 @@ export async function render(root, context = {}) {
 
   // 若从「动作库 → 开始训练」携带 exerciseId 进入且当前无进行中会话，直接启动该动作训练
   let active = await getActiveWorkoutSession();
-  if (params.exerciseId && !active && exerciseById(params.exerciseId)) {
+  if (!context.skipStart && params.exerciseId && !active && exerciseById(params.exerciseId)) {
     active = await startQuickWorkout(params.exerciseId, localDateStr());
     toast(`已开始：${exerciseById(params.exerciseId).name}`, 'ok');
   }
@@ -137,13 +160,20 @@ export async function render(root, context = {}) {
 
   const rerender = async () => {
     clear(root);
-    await render(root, context);
+    await render(root, { ...context, skipStart: true });
   };
 
   // ---- 1. 进行中训练（实时打组 + 截止时间休息倒计时） ----
   if (active) {
     const timerBox = el('div', { className: 'rest-timer' });
-    let timerState = initialTimer;
+    let timerState = active.pausedAt ? null : initialTimer;
+    // 输入框失焦和点击完成可能相邻触发，确保最后一次草稿写入先结束。
+    let pending = Promise.resolve();
+    const queueSave = task => {
+      pending = pending.catch(() => {}).then(task);
+      pending.catch(err => toast('保存失败：' + err.message, 'error'));
+      return pending;
+    };
 
     const paintTimer = () => {
       const rem = computeRestRemaining(timerState);
@@ -185,10 +215,25 @@ export async function render(root, context = {}) {
     const card = el('div', { className: 'card col' },
       el('div', { className: 'card__head', style: { marginBottom: '0' } },
         el('div', { className: 'card__title', text: `进行中：${active.planName}` }),
-        el('span', { className: 'pill pill--ok', text: '草稿已保存' }),
+        el('span', { className: 'pill pill--ok', text: active.pausedAt ? '已暂停' : '草稿已保存' }),
       ),
       timerBox,
     );
+
+    card.appendChild(el('button', {
+      className: 'btn btn--ghost btn--block', type: 'button', text: active.pausedAt ? '继续计时' : '暂停训练',
+      onClick: async event => {
+        const button = event.currentTarget;
+        button.disabled = true;
+        try {
+          await queueSave(async () => {
+            await saveWorkoutSession(toggleWorkoutPause(active));
+            await clearRestTimer();
+          });
+          await rerender();
+        } catch { button.disabled = false; }
+      },
+    }));
 
     active.items.forEach((item) => {
       const last = lastPerformanceForExercise(sessions, item.exerciseId);
@@ -212,10 +257,13 @@ export async function render(root, context = {}) {
           text: st.done ? '✓' : '完成',
           attr: { 'aria-pressed': String(st.done) },
         });
-        const syncSet = async (startRest = false) => {
+        wIn.disabled = vIn.disabled = doneBtn.disabled = !!active.pausedAt;
+        const readSet = () => {
           st.weightKg = Math.max(0, Number(wIn.value) || 0);
           if (item.mode === 'timed') st.seconds = Math.max(0, Math.round(Number(vIn.value) || 0));
           else st.reps = Math.max(0, Math.round(Number(vIn.value) || 0));
+        };
+        const syncSet = (startRest = false) => queueSave(async () => {
           await saveWorkoutSession(active);
           if (startRest) {
             timerState = createRestTimer(item.restSec || 90, { exerciseId: item.exerciseId, sessionId: active.id });
@@ -223,15 +271,22 @@ export async function render(root, context = {}) {
             paintTimer();
             ensureTimerLoop();
           }
-        };
-        wIn.addEventListener('change', () => { syncSet(false); });
-        vIn.addEventListener('change', () => { syncSet(false); });
+        });
+        const changed = () => { readSet(); syncSet(); };
+        wIn.addEventListener('change', changed);
+        vIn.addEventListener('change', changed);
         doneBtn.addEventListener('click', async () => {
+          readSet();
+          if (!st.done && !validWorkoutSet(item, st)) {
+            toast(item.mode === 'timed' ? '请填写秒数' : item.mode === 'weight' ? '请填写重量和次数' : '请填写次数', 'error');
+            return;
+          }
           st.done = !st.done;
           st.completedAt = st.done ? Date.now() : null;
           doneBtn.className = `btn ${st.done ? 'btn--primary' : 'btn--ghost'} btn--sm`;
           doneBtn.textContent = st.done ? '✓' : '完成';
-          await syncSet(st.done);
+          doneBtn.setAttribute('aria-pressed', String(st.done));
+          syncSet(st.done);
         });
         exBlock.appendChild(el('div', { className: `set-row${st.done ? ' set-row--done' : ''}` },
           el('span', { className: 'muted', text: `${st.warmup ? '热' : sIdx + 1}` }),
@@ -240,12 +295,12 @@ export async function render(root, context = {}) {
           doneBtn,
         ));
       });
-      exBlock.appendChild(el('button', {
+      if (!active.pausedAt) exBlock.appendChild(el('button', {
         className: 'btn btn--ghost btn--sm', type: 'button', text: '+ 加一组',
         onClick: async () => {
           const prev = item.sets.at(-1) || {};
           item.sets.push({ id: `set_${Date.now()}`, index: item.sets.length, warmup: false, weightKg: prev.weightKg || 0, reps: prev.reps || 10, seconds: prev.seconds || 45, done: false });
-          await saveWorkoutSession(active);
+          await queueSave(() => saveWorkoutSession(active));
           await rerender();
         },
       }));
@@ -257,7 +312,11 @@ export async function render(root, context = {}) {
     finishBtn.addEventListener('click', async () => {
       finishBtn.disabled = true;
       try {
-        const res = await completeWorkout(active.id);
+        await pending;
+        if (!sessionSummary(active).effectiveSets) throw new Error('请至少完成一个有效组，热身组不计入');
+        const minutes = await askMinutes(active);
+        if (minutes == null) { finishBtn.disabled = false; return; }
+        const res = await completeWorkout(active.id, { minutes });
         toast(res.alreadyCompleted ? '该训练已完成' : `训练完成！已计入运动消耗 ${res.session.kcalBurned} kcal`, 'ok');
         if (typeof context.onMutated === 'function') context.onMutated();
         await rerender();
@@ -270,6 +329,7 @@ export async function render(root, context = {}) {
     abandonBtn.addEventListener('click', async () => {
       const ok = await confirmDialog({ title: '放弃这次训练？', message: '未完成的草稿将被标记放弃，不会写入运动消耗。', okText: '放弃' });
       if (!ok) return;
+      await pending;
       await abandonWorkout(active.id);
       toast('已放弃未完成训练', 'info');
       await rerender();
@@ -373,6 +433,16 @@ export async function render(root, context = {}) {
           el('div', { className: 'strong', text: s.planName }),
           el('div', { className: 'list__item--meta', text: `${fmtDateCN(s.date)} · ${s.minutes} 分钟 · ${s.kcalBurned} kcal · ${sum.effectiveSets} 组 / ${sum.totalVolume} kg` }),
         ),
+        el('button', { className: 'btn btn--ghost btn--sm', type: 'button', text: '改时长', onClick: async () => {
+          const minutes = await askMinutes(s, true);
+          if (minutes == null) return;
+          try {
+            await adjustWorkoutMinutes(s.id, minutes);
+            if (typeof context.onMutated === 'function') context.onMutated();
+            await rerender();
+            toast('已更新训练时长和消耗', 'ok');
+          } catch (err) { toast(err.message, 'error'); }
+        } }),
         el('button', { className: 'btn btn--ghost btn--sm btn--danger', type: 'button', text: '删除', onClick: async () => {
           const ok = await confirmDialog({ title: '删除这次训练记录？', message: `将同时移除关联的运动消耗（${s.kcalBurned} kcal），并重算 PR 与统计。`, okText: '删除' });
           if (!ok) return;

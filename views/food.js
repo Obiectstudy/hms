@@ -1138,7 +1138,7 @@ async function paint(root, date, reload, targets) {
   const cal = calorieComparison({
     intakeKcal: intake.kcal,
     burnedKcal: summary.burned,
-    calorieTarget: Math.max(1, Number(goals.calorieTarget) || 1),
+    calorieTarget: Math.max(1, Number(targets?.calorieTarget || goals.calorieTarget) || 1),
   });
   const ratioText = !meals.length && cal.intake === 0
     ? '暂无记录 · 目标的 0%'
@@ -1197,7 +1197,7 @@ export async function render(root, options = {}) {
     // 否则两次 paint 交错会把整页内容追加两遍。
     const staging = el('div');
     // 目标只读 + 失败降级：取不到就没有每餐目标行，饮食页其余部分照常。
-    const targets = injected !== undefined ? injected : await dailyTargetsOrNull();
+    const targets = injected !== undefined ? injected : await dailyTargetsOrNull(() => storeApi.currentDailyTargets(date));
     await paint(staging, date, reload, targets);
     if (current !== seq) return;
     const kids = Array.from(staging.childNodes);

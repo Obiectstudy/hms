@@ -70,7 +70,7 @@ function findButton(root, label) {
 }
 
 function fireClick(node, extra = {}) {
-  const event = { defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, stopPropagation() {}, target: node, ...extra };
+  const event = { defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, stopPropagation() {}, target: node, currentTarget: node, ...extra };
   for (const fn of node.listeners.click || []) fn(event);
   return event;
 }
@@ -5496,6 +5496,175 @@ await checkAsync('作息偏移：默认餐次按偏移整体后移，10:30 不�
       return renderCloud(transport);
     }
 
+    await checkAsync('2.3.4 训练界面：空组拦截、暂停恢复、确认完成、改时长不双记', async () => {
+      await withStorage(async () => {
+        clearOverlays();
+        const original = await accountsMod.ensureDefaultAccount();
+        const account = await accountsMod.createAccount({ name: '训练流程' });
+        await store.switchAccount(account.id);
+        try {
+          const plans = await import('../views/training-plans.js');
+          const root = new dom.FakeNode('div');
+          await store.startQuickWorkout('barbell-bench-press');
+          await plans.render(root);
+          clickIn(root, '完成训练');
+          await tick(20);
+          assert.ok(toasts().some(t => t.includes('有效组')));
+          assert.equal((await db.getAll('exercises')).length, 0);
+          clickIn(root, '暂停训练');
+          await tick(40);
+          assert.ok((await store.getActiveWorkoutSession()).pausedAt);
+          clickIn(root, '继续计时');
+          await tick(40);
+          assert.equal((await store.getActiveWorkoutSession()).pausedAt, null);
+          const weight = byClass(root, 'input').find(n => n.placeholder === 'kg');
+          weight.value = '25';
+          clickIn(root, '完成');
+          clickIn(root, '完成训练');
+          await tick(50);
+          fillSheet(['35']);
+          clickSheet('确认完成');
+          await tick(70);
+          assert.equal((await store.getActiveWorkoutSession()), null);
+          assert.equal((await db.getAll('exercises'))[0].minutes, 35);
+          clickIn(root, '改时长');
+          await tick();
+          fillSheet(['15']);
+          clickSheet('保存修改');
+          await tick(70);
+          assert.deepEqual((await db.getAll('exercises')).map(r => r.minutes), [15]);
+        } finally { await store.switchAccount(original.id); }
+      });
+    });
+
+    await checkAsync('2.3.4 云同步：本机到期不发请求，保留绑定和恢复码，过期响应不清新会话', async () => {
+      await withStorage(async () => {
+        clearOverlays();
+        const { id } = await accountsMod.ensureDefaultAccount();
+        cloudConfig.writeCloudAuth(id, { username: 'xiaolin', token: 'old', expiresAt: Date.now() - 1, serverId: '2' });
+        const fake = fakeTransport();
+        const root = await renderCloud(fake);
+        assert.ok(nodeText(root).includes('登录已失效') && !nodeText(root).includes('已登录'));
+        assert.equal(buttonsWithText(root, '重新登录').length, 1);
+        assert.equal(buttonsWithText(root, '导出本机备份').length, 1);
+        assert.equal(buttonsWithText(root, '立即同步').length, 0);
+        assert.equal(fake.calls.length, 0);
+        assert.equal(cloudConfig.readCloudAuth(id).serverId, '2');
+        assert.equal(cloudConfig.readCloudAuth(id).token, '');
+        cloudConfig.writeCloudAuth(id, { token: 'fresh', pendingRecoveryCode: 'pending' });
+        cloudConfig.expireCloudSession(id, 'old');
+        assert.equal(cloudConfig.readCloudAuth(id).token, 'fresh');
+        cloudConfig.expireCloudSession(id, 'fresh');
+        assert.equal(cloudConfig.readCloudAuth(id).pendingRecoveryCode, 'pending');
+      });
+    });
+
+    await checkAsync('2.3.4 重登其他云账号时保留原绑定，绝不上传本机记录', async () => {
+      await withStorage(async () => {
+        clearOverlays();
+        const { id } = await accountsMod.ensureDefaultAccount();
+        cloudConfig.writeCloudAuth(id, { username: 'original', serverId: '2', token: 'old', expiresAt: 1 });
+        const fake = fakeTransport({ login: () => ({ ok: true, userId: 3, token: 'other' }) });
+        const root = await renderCloud(fake);
+        clickIn(root, '重新登录');
+        await tick();
+        fillSheet(['another', 'test-password']);
+        clickSheet('登录');
+        await tick(30);
+        assert.ok(toasts().some(t => t.includes('原云账号')));
+        assert.deepEqual(fake.calls.map(c => c.name), ['login']);
+        assert.equal(cloudConfig.readCloudAuth(id).serverId, '2');
+        assert.equal(cloudConfig.readCloudAuth(id).token, '');
+        clickSheet('取消');
+        await tick();
+      });
+    });
+
+    await checkAsync('2.3.4 云同步：非 JSON 的 HTTP 401 仍应提示重新登录', async () => {
+      const transport = cloudTransport.createCloudTransport({ baseUrl: CLOUD_URL,
+        fetchImpl: async () => ({ status: 401, ok: false, text: async () => 'Unauthorized' }) });
+      assert.equal((await transport.pull({ token: 'expired' })).error, 'unauthorized');
+    });
+
+    await checkAsync('2.3.4 云同步：复现 536 条待同步记录，401 后原账号重登从 rev 1 自动上传到 rev 2', async () => {
+      await withStorage(async () => {
+        clearOverlays();
+        const original = await accountsMod.ensureDefaultAccount();
+        const account = await accountsMod.createAccount({ name: '回归测试' });
+        await store.switchAccount(account.id);
+        const lengths = data => ['weights', 'meals', 'exercises', 'waters'].map(key => data[key].length);
+        try {
+          const records = (length, fields) => Array.from({ length }, (_, i) => ({
+            id: i + 1, date: new Date(Date.UTC(2025, 0, i + 1)).toISOString().slice(0, 10), ...fields,
+          }));
+          await db.loadAll({ weights: records(49, { weightKg: 70 }), waters: records(63, { ml: 250 }),
+            meals: records(279, { items: [{ name: '米饭', grams: 120, kcal: 140 }] }),
+            exercises: records(145, { type: 'walk', minutes: 10, kcalBurned: 30 }) }, 'replace');
+          await store.setSyncState({ rev: 1, savedAt: 1700000000000, checksum: 'old-state' });
+          cloudConfig.writeCloudAuth(account.id, { token: 'expired', username: 'xiaolin', serverId: '2' });
+          const fake = fakeTransport({
+            pull: ({ token }) => token === 'expired' ? { ok: false, error: 'unauthorized', message: '登录已失效，请重新登录' }
+              : { ok: true, rev: 1, payload: REMOTE_PAYLOAD, savedAt: 1700000000000 },
+            login: () => ({ ok: true, userId: 2, token: 'new', expiresAt: Date.now() + 60000 }),
+            push: ({ baseRev }) => ({ ok: true, rev: baseRev + 1 }),
+          });
+          const root = await renderCloud(fake);
+          assert.ok(nodeText(root).includes('536 条'));
+          clickIn(root, '立即同步');
+          await tick(180);
+          assert.equal((await store.getSyncState()).rev, 1);
+          assert.ok(!nodeText(root).includes('已登录'));
+          assert.deepEqual(lengths(await db.dumpAll()), [49, 279, 145, 63]);
+          clickIn(root, '重新登录');
+          await tick();
+          assert.equal(byClass(sheetOf(), 'input')[0].value, 'xiaolin');
+          fillSheet(['xiaolin', 'test-password']);
+          clickSheet('登录');
+          await tick(250);
+          assert.deepEqual(fake.calls.map(c => c.name), ['pull', 'login', 'pull', 'push']);
+          const sent = fake.calls.at(-1).args;
+          assert.equal(sent.token, 'new');
+          assert.equal(sent.baseRev, 1);
+          assert.deepEqual(lengths((await syncMod.decodePayloadFromCloud(sent.payload)).payload), [49, 279, 145, 63]);
+          assert.equal((await store.getSyncState()).rev, 2);
+          assert.deepEqual(lengths(await db.dumpAll()), [49, 279, 145, 63]);
+          assert.equal(cloudConfig.readCloudAuth(account.id).needsLogin, false);
+        } finally {
+          window.HMS.cloud?.cancel?.();
+          delete window.HMS.cloud;
+          await store.switchAccount(original.id);
+        }
+      });
+    });
+
+    await checkAsync('2.3.4 云同步：自动上传遇到网络异常保留会话，401 才暂停，停止重复请求', async () => {
+      await withStorage(async () => {
+        clearOverlays();
+        const { id } = await accountsMod.ensureDefaultAccount();
+        await store.clearSyncState();
+        cloudConfig.writeCloudAuth(id, { username: 'xiaolin', serverId: '2', token: 'current' });
+        const fake = fakeTransport({
+          pull: () => ({ ok: true, rev: 0, payload: {} }),
+          push: () => ({ ok: false, error: 'network' }),
+        });
+        await renderCloud(fake);
+        const scheduler = window.HMS.cloud;
+        try {
+          scheduler.schedule('local-change');
+          await scheduler.flush();
+          assert.equal(cloudConfig.readCloudAuth(id).token, 'current');
+          fake.handlers.push = () => ({ ok: false, status: 401 });
+          scheduler.schedule('local-change');
+          await scheduler.flush();
+          assert.equal(cloudConfig.readCloudAuth(id).needsLogin, true);
+          assert.equal((await store.getSyncState()).rev, 0);
+          scheduler.schedule('local-change');
+          await scheduler.flush();
+          assert.deepEqual(fake.calls.map(c => c.name), ['pull', 'push', 'pull', 'push']);
+        } finally { scheduler.cancel(); delete window.HMS.cloud; }
+      });
+    });
+
     await checkAsync('云同步：baseUrl 为空时显示「未配置」，零请求、不影响本地功能', async () => {
       await withStorage(async () => {
         clearOverlays();
@@ -5608,7 +5777,7 @@ await checkAsync('作息偏移：默认餐次按偏移整体后移，10:30 不�
         await store.clearSyncState();
         await store.logWeight({ date: '2001-08-08', weightKg: 67 });
         const fake = fakeTransport({
-          login: () => ({ ok: true, token: 'tok-login', userId: 'u_2002', expiresAt: 1700000000000 }),
+          login: () => ({ ok: true, token: 'tok-login', userId: 'u_2002', expiresAt: Date.now() + 86400000 }),
           pull: () => ({ ok: true, rev: 0, savedAt: 0, payload: {} }),
           push: ({ baseRev }) => ({ ok: true, rev: baseRev + 1 }),
         });
@@ -5905,6 +6074,20 @@ await checkAsync('作息偏移：默认餐次按偏移整体后移，10:30 不�
         await db.setMeta('marker', 'local-only');
         fake.handlers.pull = () => ({ ok: true, rev: 3, savedAt: 1700000000001, payload: REMOTE_PAYLOAD });
         clickIn(shown, '立即同步');
+        await tick(40);
+        clickIn(latestOverlay('modal-backdrop'), '保留本机');
+        await tick(70);
+        assert.equal((await store.getSyncState()).rev, 1);
+        assert.equal(await db.getMeta('conflictBackup', null), null);
+        assert.ok((await db.dumpAll()).weights.some(w => w.date === '2006-06-06'));
+        const auto = window.HMS.cloud;
+        auto.schedule('local-change');
+        assert.equal((await auto.flush()).error, 'needs-confirmation');
+        assert.equal((await store.getSyncState()).rev, 1);
+        assert.ok((await db.dumpAll()).weights.some(w => w.date === '2006-06-06'));
+        clickIn(await renderCloud(fake), '立即同步');
+        await tick(50);
+        clickIn(latestOverlay('modal-backdrop'), '备份并拉取');
         await tick(250); // 先写冲突副本再 loadAll，链路最长
 
         const backup = await db.getMeta('conflictBackup', null);
@@ -6281,7 +6464,7 @@ await checkAsync('作息偏移：默认餐次按偏移整体后移，10:30 不�
         assert.equal(shape[4].message, '已用云端数据（rev 5）覆盖本机');
         assert.equal(shape[5].message, '本机改动已存成冲突副本，并已用云端数据（rev 6）覆盖本机');
         assert.equal(log[5].backupAt, 4000, 'conflict-pull 要回报冲突副本的存盘时间');
-        assert.equal(shape[6].message, '云端已有更新（rev 9），本机改动还没上传：再点一次「立即同步」会先把本机数据存成冲突副本，再拉取云端');
+        assert.equal(shape[6].message, '云端已有更新（rev 9），本机改动还没上传：再点「立即同步」可选择保留本机，或保存冲突副本后拉取云端');
         assert.equal(shape[7].message, '网络不可用，请检查网络后重试');
       });
     });

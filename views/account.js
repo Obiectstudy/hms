@@ -8,10 +8,10 @@ import {
   dbNameForAccount, LEGACY_DB_NAME, MAX_ACCOUNTS,
 } from '../js/accounts.js';
 import { currentAccount, switchAccount, getSyncState, setSyncState } from '../js/store.js';
-import { dumpAll, loadAll, getMeta, setMeta, beginSync, syncLabelOf } from '../js/db.js';
+import { dumpAll, loadAll, getMeta, setMeta, beginSync, syncLabelOf, getDbName } from '../js/db.js';
 import {
   baseUrl as CLOUD_BASE_URL, isCloudConfigured, readCloudAuth, writeCloudAuth,
-  clearCloudToken, bindAccountServerId,
+  clearCloudToken, bindAccountServerId, expireCloudSession,
 } from '../js/cloud-config.js';
 import { createCloudTransport } from '../js/cloud-transport.js';
 // encodePayloadForUpload / createStreamCompressor / utf8Bytes / PUSH_BODY_LIMIT_BYTES 用于「上传体积」那一行
@@ -218,11 +218,16 @@ function askCloudForm({ title, note, submitText, fields, onSubmit }) {
       });
       const submit = el('button', { className: 'btn btn--primary btn--block', text: submitText });
       submit.addEventListener('click', () => {
+        if (submit.disabled) return;
+        submit.disabled = true;
         const values = {};
         for (const control of controls) values[control.key] = control.input.value;
         Promise.resolve()
           .then(() => onSubmit(values))
-          .then((result) => close(result), (error) => toast(messageOf(error), 'error'));
+          .then((result) => close(result), (error) => {
+            submit.disabled = false;
+            toast(messageOf(error), 'error');
+          });
       });
       return el('div', { className: 'col' },
         controls.map((control) => control.node),
@@ -271,6 +276,54 @@ async function showRecoveryCode({ username, recoveryCode }) {
   }
 }
 
+// 手动和自动同步按账号串行。等待期间切号或换了会话就停止。
+const jobs = new Map();
+function syncAccount({ accountId, transport, token, interactive = false }) {
+  const dbName = getDbName();
+  const isCurrent = () => getActiveAccount()?.id === accountId && getDbName() === dbName
+    && readCloudAuth(accountId)?.token === token;
+  const task = Promise.resolve(jobs.get(accountId)).then(() => runSyncOnce({
+    accountId, transport, token, storage: SYNC_STORAGE, isCurrent,
+    onUnauthorized: expireCloudSession,
+    confirmConflict: rev => interactive && confirmDialog({
+      title: '两端都有改动',
+      message: '云端版本为 rev ' + rev + '。继续会先在本机保存冲突副本，再用云端记录替换当前数据。取消可保留本机记录并先导出备份。',
+      okText: '备份并拉取', cancelText: '保留本机',
+    }),
+  })).finally(() => { if (jobs.get(accountId) === task) jobs.delete(accountId); });
+  jobs.set(accountId, task);
+  return task;
+}
+
+export function installCloudScheduler(transport, onChange) {
+  const win = typeof window === 'undefined' ? null : window;
+  const owner = getActiveAccount()?.id;
+  if (!owner || !win?.HMS || !readCloudAuth(owner)?.token || !isCloudConfigured()) return;
+  if (!transport) transport = createCloudTransport({ baseUrl: CLOUD_BASE_URL });
+  const previous = win.HMS.cloud;
+  const pending = previous?.owner === owner && previous.pending?.();
+  previous?.cancel?.();
+  const scheduler = createSyncScheduler({
+    delayMs: SYNC_DEBOUNCE_MS,
+    resolveContext: () => {
+      if (getActiveAccount()?.id !== owner) return null;
+      const saved = readCloudAuth(owner);
+      if (!saved?.token) { onChange?.(); return null; }
+      return { accountId: owner, transport, token: saved.token };
+    },
+    runner: syncAccount,
+    onResult: result => {
+      if (getActiveAccount()?.id !== owner) return;
+      if (!result.ok) toast(result.message, 'error');
+      onChange?.();
+    },
+    onError: error => toast(messageOf(error), 'error'),
+  });
+  win.HMS.cloud = { owner, schedule: scheduler.schedule, flush: scheduler.flush,
+    cancel: scheduler.cancel, pending: scheduler.pending };
+  if (pending) scheduler.schedule('local-change');
+}
+
 export async function render(root, deps = {}) {
   const ensured = await currentAccount(); // 幂等：一次都没建过账号时先认领老库
   const accounts = listAccounts();
@@ -306,7 +359,9 @@ export async function render(root, deps = {}) {
   const legacyCurrent = isLegacy(current);
   const accountPrivacyLine = el('div', { className: 'muted', text: '' });
   const paintAccountPrivacy = () => {
-    accountPrivacyLine.textContent = loggedIn
+    accountPrivacyLine.textContent = cloudAuth?.needsLogin
+      ? '云同步已暂停，请重新登录。未同步的改动仍保存在本机。'
+      : loggedIn
       ? `已开启云同步：云端账号 ${cloudAuth.username || cloudAuth.serverId} · 最近成功同步：${fmtWhen(status.savedAt)}（${status.syncLabel === '同步失败' ? '同步失败' : status.dirty === true ? '有未同步改动' : (status.dirty === false ? '已全部同步' : '改动待确认')}）。API Key、登录令牌和照片原件不会同步。`
       : '仅本机保存：数据只存在这台设备的 IndexedDB，不会上传云端（主动拍照识别时仅将压缩照片发往所配接口）。';
   };
@@ -352,11 +407,13 @@ export async function render(root, deps = {}) {
     status = await readSyncStatus(summary);
     upload = cloudReady ? await readUploadPlan(summary, cloudAuth?.token ?? '', status.rev) : null;
     paintAccountPrivacy();
+    paintActiveBinding?.();
     const next = buildCloudCard();
     cloudCard.replaceChildren(...next.childNodes);
   }
 
   // ---- 账号列表 ----
+  let paintActiveBinding;
   const full = accounts.length >= MAX_ACCOUNTS;
   const listCard = el('div', { className: 'card col' },
     el('div', { className: 'card__head', style: { marginBottom: '0' } },
@@ -371,12 +428,18 @@ export async function render(root, deps = {}) {
     const legacy = isLegacy(account);
     const identity = legacy ? '本机老数据' : '新建的账号';
     const created = legacy ? '' : createdText(account.createdAt);
-    const bound = cloudReady ? readCloudAuth(account.id) : null;
-    const binding = bound?.token ? `已登录 ${bound.username || '云端账号'}` : (bound?.serverId ? '已绑定云端' : '');
+    const accountMeta = el('div', { className: 'account-row__meta' });
+    const paintBinding = () => {
+      const bound = cloudReady ? readCloudAuth(account.id) : null;
+      const binding = bound?.needsLogin ? '需重新登录' : bound?.token ? '已登录 ' + (bound.username || '云端账号') : (bound?.serverId ? '已绑定云端' : '');
+      accountMeta.textContent = [identity, created, active ? '当前使用' : '点一下切换', binding].filter(Boolean).join(' · ');
+    };
+    if (active) paintActiveBinding = paintBinding;
+    paintBinding();
     list.appendChild(el('div', { className: active ? 'account-row account-row--active' : 'account-row' },
       el('button', { className: 'account-row__main', onClick: guard(() => selectAccount(account)) },
         el('div', { className: 'account-row__name', text: account.name }),
-        el('div', { className: 'account-row__meta', text: [identity, created, active ? '当前使用' : '点一下切换', binding].filter(Boolean).join(' · ') }),
+        accountMeta,
       ),
       el('div', { className: 'account-row__acts' },
         el('button', { className: 'account-row__btn', text: '改名', onClick: guard(() => renameFlow(account)) }),
@@ -396,9 +459,9 @@ export async function render(root, deps = {}) {
   }));
   root.appendChild(listCard);
 
-  // 防抖同步的接线点：本阶段还没有哪个视图会在写入后通知同步，先挂到 window.HMS.cloud 上，
-  // 谁写入数据谁调 window.HMS.cloud.schedule('local-change')（本地改动后 5 秒内合并成一次同步）。
-  if (cloudReady && loggedIn) installCloudScheduler();
+  if (cloudReady && loggedIn) installCloudScheduler(transport, () => {
+    if (root.isConnected && getActiveAccount()?.id === current.id) reflectSyncedState().catch(() => {});
+  });
 
   // ---------- 云同步卡片 ----------
 
@@ -407,7 +470,7 @@ export async function render(root, deps = {}) {
       el('div', { className: 'card__head', style: { marginBottom: '0' } },
         el('div', { className: 'card__title', text: '云同步' }),
         cloudReady
-          ? el('span', { className: loggedIn ? 'pill pill--ok' : 'pill', text: loggedIn ? '已登录' : '未登录' })
+          ? el('span', { className: loggedIn ? 'pill pill--ok' : 'pill', text: loggedIn ? '已登录' : cloudAuth?.needsLogin ? '登录已失效' : '未登录' })
           : el('span', { className: 'pill pill--warn', text: '未配置' }),
       ),
     );
@@ -418,7 +481,11 @@ export async function render(root, deps = {}) {
       return card;
     }
 
-    if (loggedIn) {
+    if (cloudAuth?.needsLogin) {
+      card.appendChild(el('div', { className: 'cloud-warn', text: '请重新登录原云账号 ' + (cloudAuth.username || '') + '，登录后会重试同步。建议先导出本机备份。' }));
+      card.appendChild(el('button', { className: 'btn btn--ghost btn--sm', text: '导出本机备份', onClick: guard(() => exportBackupJSON()) }));
+    }
+    if (loggedIn || cloudAuth?.needsLogin) {
       card.appendChild(el('div', { className: 'cloud-account' },
         el('span', { className: 'cloud-account__name', text: cloudAuth.username || '云账号' }),
         cloudAuth.serverId ? el('span', { className: 'cloud-account__id', text: `ID ${cloudAuth.serverId}` }) : null,
@@ -481,8 +548,8 @@ export async function render(root, deps = {}) {
       card.appendChild(el('button', { className: 'btn btn--ghost btn--block', text: '退出登录', onClick: guard(logoutFlow) }));
     } else {
       card.appendChild(el('div', { className: 'cloud-actions' },
-        el('button', { className: 'btn btn--primary', text: '登录', onClick: guard(() => loginFlow()) }),
-        el('button', { className: 'btn btn--ghost', text: '注册', onClick: guard(() => registerFlow()) }),
+        el('button', { className: 'btn btn--primary', text: cloudAuth?.needsLogin ? '重新登录' : '登录', onClick: guard(() => loginFlow(cloudAuth?.username || '')) }),
+        cloudAuth?.serverId ? null : el('button', { className: 'btn btn--ghost', text: '注册', onClick: guard(() => registerFlow()) }),
       ));
       card.appendChild(el('button', { className: 'btn btn--ghost btn--block', text: '找回密码', onClick: guard(() => resetFlow()) }));
     }
@@ -496,12 +563,16 @@ export async function render(root, deps = {}) {
     const saved = readCloudAuth(current.id);
     const useToken = token || saved?.token;
     if (!useToken) {
-      toast('请先登录云账号', 'error');
+      await reflectSyncedState();
+      toast(saved?.needsLogin ? '登录已失效，请重新登录' : '请先登录云账号', 'error');
       return null;
     }
-    const result = await runSyncOnce({ accountId: current.id, transport, token: useToken, storage: SYNC_STORAGE });
+    window.HMS.cloud?.cancel?.();
+    const result = await syncAccount({ accountId: current.id, transport, token: useToken, interactive: true });
+    if (getActiveAccount()?.id !== current.id) return result;
     toast(result.message, result.ok ? 'ok' : 'error');
-    if (result.ok) await reflectSyncedState();
+    if (result.error === 'unauthorized') window.HMS.cloud?.cancel?.();
+    await reflectSyncedState();
     return result;
   }
 
@@ -539,18 +610,26 @@ export async function render(root, deps = {}) {
         if (!res || res.ok !== true) throw new Error(res?.message || '登录失败，请检查用户名和密码');
         const token = String(res.token ?? '').trim();
         if (!token) throw new Error('登录成功但没有拿到令牌，请联系云端管理员');
-        return { username, token, userId: String(res.userId ?? '').trim(), expiresAt: res.expiresAt };
+        const userId = String(res.userId ?? '').trim();
+        const bound = readCloudAuth(current.id)?.serverId || current.serverId;
+        if (getActiveAccount()?.id !== current.id) throw new Error('本机账号已切换，请重新登录');
+        if (bound && String(bound) !== userId) throw new Error('请使用原云账号登录。其他云账号请新建本机账号后再登录。');
+        if (Number(res.expiresAt) > 0 && Number(res.expiresAt) <= Date.now()) throw new Error('登录已过期，请检查设备时间并重新登录');
+        return { username, token, userId, expiresAt: res.expiresAt };
       },
     });
     if (!result) return null;
 
-    writeCloudAuth(current.id, {
+    if (getActiveAccount()?.id !== current.id) return null;
+    const saved = writeCloudAuth(current.id, {
       username: result.username,
       serverId: result.userId,
       token: result.token,
       expiresAt: result.expiresAt,
     });
+    if (!saved?.token) throw new Error('无法保存登录状态，请检查本机存储权限');
     if (result.userId) bindAccountServerId(current.id, result.userId);
+    installCloudScheduler(transport);
     toast(`已登录：${result.username}`, 'ok');
     const synced = await syncNow({ token: result.token }); // 登录成功立刻同步一次
     await refresh();
@@ -639,38 +718,13 @@ export async function render(root, deps = {}) {
       okText: '退出登录',
     });
     if (!ok) return;
-    clearCloudToken(current.id); // 只清令牌：本机数据与「已绑定云端」的记录都留着
+    if (!clearCloudToken(current.id)) throw new Error('无法清除登录状态，请检查存储权限');
+    window.HMS.cloud?.cancel?.();
+    delete window.HMS.cloud; // 只清令牌：本机数据与「已绑定云端」的记录都留着
     clearWidgetSummary();
     cancelNativeReminders();
     await refresh();
     toast('已退出登录，本机数据未动', 'ok');
-  }
-
-  function installCloudScheduler() {
-    const win = typeof window !== 'undefined' ? window : null;
-    const scheduler = createSyncScheduler({
-      delayMs: SYNC_DEBOUNCE_MS,
-      resolveContext: () => {
-        const active = getActiveAccount(); // 每次触发都按「当前是谁」重算，切账号后不会同步错库
-        if (!active) return null;
-        const saved = readCloudAuth(active.id);
-        if (!saved?.token) return null;
-        return { accountId: active.id, transport, token: saved.token, storage: SYNC_STORAGE };
-      },
-      onResult: (result) => {
-        if (!result.ok) toast(result.message, 'error');
-      },
-      onError: (error) => toast(messageOf(error), 'error'),
-    });
-    if (win && win.HMS) {
-      win.HMS.cloud = {
-        schedule: (reason) => scheduler.schedule(reason),
-        flush: () => scheduler.flush(),
-        cancel: () => scheduler.cancel(),
-        pending: () => scheduler.pending(),
-      };
-    }
-    return scheduler;
   }
 
   // ---------- 本机账号操作 ----------
@@ -682,6 +736,8 @@ export async function render(root, deps = {}) {
     }
     clearWidgetSummary();
     cancelNativeReminders();
+    window.HMS.cloud?.cancel?.();
+    delete window.HMS.cloud;
     await switchAccount(account.id); // 换库：库名跟着账号走，页面按新库重画
     await refresh();
     toast(`已切换到 ${account.name}`, 'ok');

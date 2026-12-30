@@ -2,9 +2,9 @@
 import { el, toast, confirmDialog, applyTheme, fmt1, fmtDateCN, staggerEnter, armPageMotion } from '../js/ui.js';
 import { localDateStr, ageFromBirthday, GUIDE, dailyTargets, mealTargetsOf, kgToUnit, weightUnitLabel } from '../js/nutrition.js';
 import {
-  getProfile, saveProfile, getGoals, saveGoals,
+  getProfile, saveProfile, getGoals, saveGoals, currentDailyTargets,
   getSettings, saveSettings, currentAccount, latestWeightOnOrBefore, getSyncState,
-  exportJSON, exportCSV, importJSON, clearAllData, exportStatus,
+  exportJSON, exportCSV, importJSON, previewImport, undoImport, lastImportTime, clearAllData, exportStatus,
   getVisionPrefs, saveVisionPrefs, getFoodCorrections, saveFoodCorrections,
   THEME_MODES, THEME_ACCENTS, DEFAULT_HOME_ORDER,
 } from '../js/store.js';
@@ -173,7 +173,7 @@ function buildVersionLabel() {
       if (info && info.versionName) return 'v' + info.versionName + '（' + info.versionCode + '）';
     }
   } catch { /* 忽略 */ }
-  return '网页版（自动更新）';
+  return '网页版（自动更新） · v2.3.4';
 }
 
 const THEME_LABELS = { light: '浅色', dark: '深色', system: '跟随系统' };
@@ -224,6 +224,7 @@ export async function render(root, options = {}) {
     dirty: syncDirty,
   });
 
+  if (cloudAuth?.needsLogin) privacy.shortText = '云同步已暂停，请重新登录';
   // 一级菜单视图（B07）
   if (!activeSection) {
     root.appendChild(el('div', { className: 'row row--between' },
@@ -349,7 +350,11 @@ export async function render(root, options = {}) {
       const sum = sumRatio();
       ratioHint.textContent = `碳水 + 蛋白质 + 脂肪 = ${Number.isFinite(sum) ? Math.round(sum) : 0}%（应为 100%）`;
     };
-    for (const node of [carbPct, proteinPct, fatPct]) node.addEventListener('input', updateRatioHint);
+    let manualRatio = goals.macroMode === 'manual';
+    for (const node of [carbPct, proteinPct, fatPct]) node.addEventListener('input', () => {
+      manualRatio = true;
+      updateRatioHint();
+    });
     updateRatioHint();
 
     const proteinBand = () => GUIDE.proteinGPerKg[goalKind.value] || GUIDE.proteinGPerKg.maintain;
@@ -374,12 +379,12 @@ export async function render(root, options = {}) {
         el('div', { className: 'muted', text: `${Math.round(t.calorieTarget)} kcal` }),
       ));
       planBox.appendChild(targetRow('热量', t.calorieTarget, '100%', 'kcal'));
-      planBox.appendChild(targetRow('蛋白质', t.protein.g, `${t.protein.pct}% · 按 ${fmt1(t.protein.gPerKg)} g/kg（${GOAL_KIND_LABELS[t.basis.goalKind] || ''}）`));
+      planBox.appendChild(targetRow('蛋白质', t.protein.g, t.basis.manual ? t.protein.pct + '% · 自定义比例' : `${t.protein.pct}% · 按 ${fmt1(t.protein.gPerKg)} g/kg（${GOAL_KIND_LABELS[t.basis.goalKind] || ''}）`));
       planBox.appendChild(targetRow('碳水', t.carb.g, `${t.carb.pct}%（指南 50~65%）`));
       planBox.appendChild(targetRow('脂肪', t.fat.g, `${t.fat.pct}%（指南 20~30%）`));
       planBox.appendChild(targetRow('膳食纤维', t.fiber.g, `指南 ${GUIDE.fiberMinG}~${GUIDE.fiberMaxG} g`));
       planBox.appendChild(targetRow('钠', t.sodium.mg, `不超过 ${GUIDE.sodiumMaxMg} mg（盐 <${GUIDE.saltMaxG} g）`, 'mg'));
-      planBox.appendChild(targetRow('饮水', t.water.ml, '按 35ml/kg 与指南基线取大', 'ml'));
+      planBox.appendChild(targetRow('饮水', t.water.ml, '每日目标', 'ml'));
       const meals = Object.keys(MEAL_SLOT_LABELS).map((slot) => {
         const m = mealTargetsOf(t, slot);
         return m ? `${MEAL_SLOT_LABELS[slot]} ${m.kcal} kcal（碳 ${fmt1(m.carbG)} / 蛋 ${fmt1(m.proteinG)} / 脂 ${fmt1(m.fatG)} 克）` : '';
@@ -389,6 +394,7 @@ export async function render(root, options = {}) {
 
     const renderBasis = (t) => {
       const b = t.basis;
+      if (b.manual) { basis.textContent = '按自定义比例计算，修改后保存生效。'; return; }
       basisLine.textContent = `推算：基础代谢 ${Math.round(Number(b.bmr) || 0)} kcal → 每日消耗 ${Math.round(Number(b.tdee) || 0)} kcal → 按「${GOAL_KIND_LABELS[b.goalKind] || b.goalKind}」调整 ${b.calorieAdjustPct >= 0 ? '+' : ''}${b.calorieAdjustPct}% = ${t.calorieTarget} kcal`;
       basis.textContent = '';
       basis.appendChild(basisLine);
@@ -407,6 +413,7 @@ export async function render(root, options = {}) {
 
     let lastTargets = null;
     const fillInputs = (computed) => {
+      manualRatio = false;
       lastTargets = computed;
       calorieTarget.value = String(computed.calorieTarget);
       carbPct.value = String(computed.carb.pct);
@@ -417,10 +424,17 @@ export async function render(root, options = {}) {
       sodiumMg.value = String(computed.sodium.mg);
       updateRatioHint();
     };
-    const refreshTargets = async (kind = goalKind.value) => {
+    const refreshTargets = async (kind = goalKind.value, initial = false) => {
       try {
-        const t = await computeTargets(kind);
+        const t = initial ? await currentDailyTargets() : await computeTargets(kind);
+        latestWeightRecord = await latestWeightOnOrBefore(localDateStr()).catch(() => null);
         lastTargets = t;
+        if (initial && !manualRatio) {
+          carbPct.value = String(t.carb.pct);
+          proteinPct.value = String(t.protein.pct);
+          fatPct.value = String(t.fat.pct);
+          updateRatioHint();
+        }
         renderPlan(t);
         renderBasis(t);
       } catch (err) {
@@ -442,14 +456,15 @@ export async function render(root, options = {}) {
     const goalsSave = el('button', { className: 'btn btn--primary btn--block', text: '保存目标' });
     goalsSave.addEventListener('click', async () => {
       const calories = Number(calorieTarget.value);
-      if (!Number.isFinite(calories) || calories < 800 || calories > 6000) { toast('热量目标请填写 800~6000 kcal', 'error'); return; }
+      if (!Number.isFinite(calories) || calories < GUIDE.calorieTargetMin || calories > GUIDE.calorieTargetMax) { toast('热量目标请填写 1200~4000 kcal', 'error'); return; }
       const sum = sumRatio();
-      if (!Number.isFinite(sum) || Math.abs(sum - 100) > 2) { toast('三项比例之和需为 100%', 'error'); return; }
+      if (!Number.isFinite(sum) || sum !== 100 || [carbPct, proteinPct, fatPct].some(n => !Number.isInteger(Number(n.value)) || Number(n.value) <= 0)) { toast('三项比例之和需为 100%', 'error'); return; }
       const water = Number(waterMl.value);
       if (!Number.isFinite(water) || water < 500 || water > 6000) { toast('饮水目标请填写 500~6000 ml', 'error'); return; }
       goalsSave.disabled = true;
       try {
         await saveGoals({
+          macroMode: manualRatio ? 'manual' : 'auto',
           calorieTarget: Math.round(calories), carbPct: Math.round(Number(carbPct.value)), proteinPct: Math.round(Number(proteinPct.value)), fatPct: Math.round(Number(fatPct.value)),
           waterMl: Math.round(water), weightTargetKg: numberOrNull(goalWeightTarget.value) || undefined, goalKind: goalKind.value,
           proteinGPerKg: (goals.proteinGPerKg != null ? goals.proteinGPerKg : (lastTargets ? lastTargets.basis.gPerKg : undefined)),
@@ -473,7 +488,7 @@ export async function render(root, options = {}) {
       el('div', { className: 'grid-2' }, labeled('饮水目标 (ml)', waterMl), labeled('目标体重 (kg)', goalWeightTarget)),
       planBox, basis, estimateBtn, goalsSave,
     ));
-    refreshTargets(goals.goalKind || 'maintain');
+    refreshTargets(goals.goalKind || 'maintain', true);
 
     const offsetOptions = SLOT_OFFSET_OPTIONS.slice();
     const savedOffset = Number(currentSettings.slotOffsetMinutes) || 0;
@@ -723,36 +738,73 @@ export async function render(root, options = {}) {
       { value: 'replace', label: '覆盖（先清空现有数据）' },
     ], 'merge');
     const importBtn = el('button', { className: 'btn btn--ghost btn--block', text: '导入 JSON' });
-    let pending = null;
+    const preview = el('div', { className: 'muted', attr: { 'aria-live': 'polite' } });
+    const lastImport = await lastImportTime().catch(() => null);
+    const undoBtn = lastImport ? el('button', {
+      className: 'btn btn--ghost btn--block', text: '恢复导入前数据 · ' + new Date(lastImport).toLocaleString(),
+      onClick: async () => {
+        if (!await confirmDialog({ title: '恢复导入前数据？', message: '恢复后，当前记录将替换为恢复点，操作前会保存当前数据。', okText: '确认恢复' })) return;
+        undoBtn.disabled = true;
+        try { await undoImport(); toast('已恢复导入前数据', 'ok'); await window.HMS.refresh(); }
+        catch (err) { undoBtn.disabled = false; toast(err.message, 'error'); }
+      },
+    }) : null;
+    let pending = null, revision = 0, fileRevision = 0, reviewed = null;
+    const showPreview = async () => {
+      const token = ++revision;
+      reviewed = null;
+      importBtn.disabled = true;
+      preview.textContent = '';
+      if (!pending) return;
+      try {
+        const plan = await previewImport(pending, modeSelect.value);
+        if (token !== revision) return;
+        reviewed = plan;
+        preview.textContent = '导入前后记录数 · ' + plan.summary.join(' · ');
+        importBtn.disabled = false;
+      } catch (err) { if (token === revision) preview.textContent = err.message; }
+    };
+    modeSelect.addEventListener('change', showPreview);
     fileInput.addEventListener('change', async () => {
-      pending = null;
+      pending = reviewed = null;
+      revision++;
+      const token = ++fileRevision;
+      importBtn.disabled = true;
+      preview.textContent = '';
       const file = fileInput.files && fileInput.files[0];
       if (!file) return;
       try {
         const parsed = JSON.parse(await file.text());
         if (!parsed || typeof parsed !== 'object') throw new Error('文件内容不是对象');
+        if (token !== fileRevision) return;
         pending = parsed;
+        await showPreview();
         toast(`已读取 ${file.name}`, 'ok');
-      } catch (err) { toast(`读取失败：${err.message || err}`, 'error'); fileInput.value = ''; }
+      } catch (err) {
+        if (token !== fileRevision) return;
+        toast('读取失败：' + (err.message || err), 'error');
+        fileInput.value = '';
+      }
     });
     importBtn.addEventListener('click', async () => {
-      if (!pending) { toast('请先选择要导入的 JSON 文件', 'error'); return; }
+      if (!pending || !reviewed) { toast('请先选择要导入的 JSON 文件', 'error'); return; }
       const mode = modeSelect.value;
+      const source = pending;
+      const token = revision;
       const ok = await confirmDialog({
         title: mode === 'replace' ? '确认覆盖导入？' : '确认合并导入？',
-        message: mode === 'replace'
-          ? '覆盖导入会先清空现有的健康记录，且无法撤销。建议先导出备份。'
-          : '合并导入会按日期/编号去重后写入，现有记录保持不变。',
+        message: preview.textContent + '\n' + (mode === 'replace'
+          ? '将替换当前健康记录。' : '按日期或编号去重，保留现有记录。') + '本机会保留最近一次导入前的恢复点，建议另存 JSON。',
         okText: mode === 'replace' ? '清空并导入' : '合并导入',
       });
-      if (!ok) return;
+      if (!ok || token !== revision) return;
       importBtn.disabled = true;
       try {
-        const result = await importJSON(pending, mode);
+        const result = await importJSON(source, mode, reviewed);
         toast(`导入完成：体重 ${result.weights || 0}、饮食 ${result.meals || 0}、运动 ${result.exercises || 0}、饮水 ${result.waters || 0}`, 'ok');
         pending = null; fileInput.value = '';
         await window.HMS.refresh();
-      } catch (err) { toast(`导入失败：${err.message || err}`, 'error'); importBtn.disabled = false; }
+      } catch (err) { toast('导入失败：' + (err.message || err), 'error'); await showPreview(); }
     });
     const clearBtn = el('button', { className: 'btn btn--danger btn--block', text: '清空所有健康数据' });
     clearBtn.addEventListener('click', async () => {
@@ -774,7 +826,7 @@ export async function render(root, options = {}) {
       el('div', { className: 'divider' }),
       labeled('选择备份文件', fileInput),
       labeled('导入方式', modeSelect),
-      importBtn,
+      preview, importBtn, undoBtn,
       el('div', { className: 'divider' }),
       el('button', { className: 'btn btn--ghost btn--block', text: '打开自检页', onClick: () => go('#/debug') }),
       clearBtn,
