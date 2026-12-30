@@ -1,0 +1,203 @@
+name: HMS 2.3.4 Android
+
+on:
+  push:
+    branches: ['source/2.3.4']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hms-android-234-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'Obiectstudy/hms' && github.ref == 'refs/heads/source/2.3.4'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      artifact: ${{ steps.check.outputs.artifact }}
+      digest: ${{ steps.check.outputs.digest }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            android
+            cloud
+            docs
+            icons
+            js
+            tests
+            tools
+            views
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Run all local tests
+        env:
+          TZ: Asia/Shanghai
+        run: |
+          node --input-type=module <<'JS'
+          import {runAll, report} from './tests/all.mjs';
+          const result = report(await runAll());
+          if (!result.ok || result.results.length !== 12) process.exitCode = 1;
+          JS
+      - name: Stage the same assets as the Windows build
+        run: |
+          python3 - <<'PY'
+          import re, shutil
+          from pathlib import Path
+          web = Path("android/app/src/main/assets/www")
+          web.mkdir(parents=True, exist_ok=False)
+          body = re.search(r"const PRECACHE\s*=\s*\[(.*?)\];", Path("sw.js").read_text(), re.S)[1]
+          files = {f or "index.html" for f in re.findall(r"'\./([^']*)'", body)} | {"sw.js"}
+          assert len(files) == 59
+          for name in sorted(files):
+              src = Path(name)
+              assert not src.is_absolute() and '..' not in src.parts and src.is_file()
+              dst = web / src
+              dst.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copyfile(src, dst)
+          PY
+      - name: Assemble unsigned release with Gradle 8.7 and JDK 17
+        working-directory: android
+        shell: bash
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          test ! -e keystore.properties
+          test -x "$ANDROID_HOME/build-tools/34.0.0/apksigner"
+          test -f "$ANDROID_HOME/platforms/android-34/android.jar"
+          echo 'cb0da6751c2b753a16ac168bb354870ebb1e162e9083f116729cec9c781156b8  gradle/wrapper/gradle-wrapper.jar' | sha256sum -c -
+          # Use official repositories in CI. Leave the Windows mirror settings in Git.
+          sed -i '/maven.aliyun.com/d' build.gradle
+          sed -i -e '/^distributionUrl=/d' -e '/^distributionSha256Sum=/d' -e '/^networkTimeout=/d' gradle/wrapper/gradle-wrapper.properties
+          printf '\ndistributionUrl=https://services.gradle.org/distributions/gradle-8.7-bin.zip\ndistributionSha256Sum=544c35d6bd849ae8a5ed0bcea39ba677dc40f49df7d1835561582da2009b961d\nnetworkTimeout=60000\n' >> gradle/wrapper/gradle-wrapper.properties
+          bash gradlew --no-daemon --console=plain :app:assembleRelease
+      - name: Verify package, version, alignment and every asset
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          bt="$ANDROID_HOME/build-tools/34.0.0"
+          apk=HMS-2.3.4-unsigned.apk
+          cp android/app/build/outputs/apk/release/app-release-unsigned.apk "$apk"
+          "$bt/zipalign" -c 4 "$apk"
+          "$bt/aapt2" dump badging "$apk" > badging.txt
+          grep -F "package: name='com.obiectstudy.hms' versionCode='27' versionName='2.3.4'" badging.txt
+          grep -Fx "sdkVersion:'24'" badging.txt
+          python3 - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+          root = Path("android/app/src/main/assets/www")
+          expected = {"assets/www/" + p.relative_to(root).as_posix(): p for p in root.rglob("*") if p.is_file()}
+          with ZipFile("HMS-2.3.4-unsigned.apk") as apk:
+              names = [n for n in apk.namelist() if n.startswith("assets/www/") and not n.endswith("/")]
+              assert len(names) == len(expected) == 59 and set(names) == set(expected)
+              assert apk.getinfo("classes.dex").file_size > 0 and apk.testzip() is None
+              for name, src in expected.items():
+                  assert apk.read(name) == src.read_bytes(), name
+          PY
+          echo "digest=$(sha256sum "$apk" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "artifact=HMS-2.3.4-UNSIGNED-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          echo 'Unsigned build verified. Do not install this intermediate APK.' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ steps.check.outputs.artifact }}
+          path: HMS-2.3.4-unsigned.apk
+          retention-days: 3
+          if-no-files-found: error
+
+  sign:
+    name: Verify original certificate and sign
+    needs: build
+    if: github.repository == 'Obiectstudy/hms' && github.ref == 'refs/heads/source/2.3.4'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    environment: hms-android-234
+    steps:
+      - name: Check signing configuration
+        id: config
+        shell: bash
+        env:
+          FLAGS: ${{ secrets.HMS_KEYSTORE_BASE64 != '' }} ${{ secrets.HMS_STORE_PASSWORD != '' }} ${{ secrets.HMS_KEY_ALIAS != '' }} ${{ secrets.HMS_KEY_PASSWORD != '' }} ${{ secrets.HMS_233_CERT_SHA256 != '' }}
+        run: |
+          set -euo pipefail
+          case "$FLAGS" in
+            'true true true true true') echo 'ready=true' >> "$GITHUB_OUTPUT" ;;
+            'false false false false false')
+              echo '::warning::No signing secrets. Only the unsigned build exists.'
+              echo '### No signed APK. Configure hms-android-234, then re-run all jobs.' >> "$GITHUB_STEP_SUMMARY"
+              echo 'ready=false' >> "$GITHUB_OUTPUT" ;;
+            *) echo '::error::Incomplete signing configuration. Five environment secrets are required.'; exit 1 ;;
+          esac
+      # No Git checkout, Gradle, app scripts or dependencies run on this runner.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: steps.config.outputs.ready == 'true'
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: input
+      - name: Check the exact input before using the release key
+        if: steps.config.outputs.ready == 'true'
+        shell: bash
+        env:
+          EXPECTED: ${{ needs.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED" =~ ^[0-9a-f]{64}$ ]]
+          echo "$EXPECTED  input/HMS-2.3.4-unsigned.apk" | sha256sum -c -
+          mkdir out
+      - name: Sign APK and require the 2.3.3 certificate
+        if: steps.config.outputs.ready == 'true'
+        shell: bash
+        env:
+          KS_B64: ${{ secrets.HMS_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.HMS_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.HMS_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.HMS_KEY_PASSWORD }}
+          CERT_233: ${{ secrets.HMS_233_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          bt="$ANDROID_HOME/build-tools/34.0.0"
+          apk=out/HMS-2.3.4.apk
+          expected=$(printf '%s' "$CERT_233" | tr -d '[:space:]:' | tr 'A-F' 'a-f')
+          [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || { echo '::error::Invalid 2.3.3 certificate fingerprint'; exit 1; }
+          ks=$(mktemp "$RUNNER_TEMP/hms.XXXXXXXX")
+          trap 'rm -f -- "$ks"' EXIT
+          printf '%s' "$KS_B64" | base64 --decode > "$ks"
+          unset KS_B64 CERT_233
+          "$bt/apksigner" sign --ks "$ks" --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:STORE_PASS --key-pass env:KEY_PASS \
+            --v1-signing-enabled true --v2-signing-enabled true --v4-signing-enabled false \
+            --out "$apk" input/HMS-2.3.4-unsigned.apk
+          unset STORE_PASS KEY_PASS KEY_ALIAS
+          rm -f -- "$ks"
+          "$bt/apksigner" verify --verbose --print-certs "$apk" > "$RUNNER_TEMP/certs.txt"
+          actual=$(sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([0-9a-fA-F]{64})$/\1/p' "$RUNNER_TEMP/certs.txt" | tr 'A-F' 'a-f')
+          if [[ "$actual" != "$expected" ]]; then
+            rm -f "$apk"
+            echo '::error::Signer does not match 2.3.3. No signed artifact will be published.'
+            exit 1
+          fi
+          "$bt/zipalign" -c 4 "$apk"
+          "$bt/aapt2" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
+          grep -F "package: name='com.obiectstudy.hms' versionCode='27' versionName='2.3.4'" "$RUNNER_TEMP/badging.txt"
+          grep -Fx "sdkVersion:'24'" "$RUNNER_TEMP/badging.txt"
+          (cd out && sha256sum HMS-2.3.4.apk > SHA256SUMS)
+          printf '### Signed HMS 2.3.4 (27)\nOriginal signer verified. Source %s\n\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          cat out/SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: steps.config.outputs.ready == 'true'
+        with:
+          name: HMS-2.3.4-SIGNED-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            out/HMS-2.3.4.apk
+            out/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
